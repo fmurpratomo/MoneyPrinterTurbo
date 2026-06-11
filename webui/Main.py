@@ -1,6 +1,8 @@
 import os
+import re
 import sys
 import webbrowser
+from datetime import datetime
 from uuid import UUID, uuid4
 
 import requests
@@ -26,6 +28,126 @@ from app.models.schema import (
 from app.services import llm, voice
 from app.services import task as tm
 from app.utils import utils
+
+import glob
+import shutil
+import hashlib
+import subprocess
+
+_FOLDER_VIDEO_EXTS = {".mp4", ".mov", ".mkv", ".avi", ".flv", ".webm"}
+_FOLDER_IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".bmp", ".webp"}
+
+
+def _video_codec(path):
+    try:
+        out = subprocess.run(
+            ["ffprobe", "-v", "error", "-select_streams", "v:0",
+             "-show_entries", "stream=codec_name", "-of", "csv=p=0", path],
+            capture_output=True, text=True, timeout=60,
+        )
+        return out.stdout.strip().lower()
+    except Exception:
+        return ""
+
+
+def ingest_local_folder(folder_path):
+    """Scan a folder for media files, normalize them into storage/local_videos,
+    and return a list of absolute file paths usable as local materials.
+
+    - Video files are transcoded to clean H.264 MP4 (8-bit, rotation baked in,
+      long side capped at 1920) unless already plain H.264 .mp4.
+    - .webp images are converted to .jpg; other images are copied as-is.
+    Returns (materials, error_message)."""
+    if not folder_path or not os.path.isdir(folder_path):
+        return [], f"Folder not found: {folder_path}"
+
+    local_videos_dir = utils.storage_dir("local_videos", create=True)
+    materials = []
+    for name in sorted(os.listdir(folder_path)):
+        src = os.path.join(folder_path, name)
+        if not os.path.isfile(src):
+            continue
+        stem, ext = os.path.splitext(name)
+        ext = ext.lower()
+        # Stable id from the absolute source path so re-runs reuse, not duplicate.
+        fid = hashlib.md5(os.path.abspath(src).encode()).hexdigest()[:8]
+
+        if ext in _FOLDER_IMAGE_EXTS:
+            if ext == ".webp":
+                dst = os.path.join(local_videos_dir, f"{fid}_{stem}.jpg")
+                if not os.path.exists(dst):
+                    subprocess.run(["ffmpeg", "-nostdin", "-y", "-loglevel", "error",
+                                    "-i", src, dst], check=True)
+            else:
+                dst = os.path.join(local_videos_dir, f"{fid}_{name}")
+                if not os.path.exists(dst):
+                    shutil.copy2(src, dst)
+            materials.append(dst)
+
+        elif ext in _FOLDER_VIDEO_EXTS:
+            dst = os.path.join(local_videos_dir, f"{fid}_{stem}.mp4")
+            if not os.path.exists(dst):
+                if ext == ".mp4" and _video_codec(src) in ("h264", "avc1"):
+                    shutil.copy2(src, dst)
+                else:
+                    subprocess.run([
+                        "ffmpeg", "-nostdin", "-y", "-loglevel", "error", "-i", src,
+                        "-map", "0:v:0", "-map", "0:a:0?",
+                        "-vf", "scale='min(1920,iw)':'min(1920,ih)':"
+                               "force_original_aspect_ratio=decrease:flags=lanczos,format=yuv420p",
+                        "-c:v", "h264_videotoolbox", "-b:v", "8M",
+                        "-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart", dst,
+                    ], check=True)
+            materials.append(dst)
+
+    if not materials:
+        return [], f"No video/image files found in: {folder_path}"
+    return materials, None
+
+
+def pick_folder_with_finder(initial_dir=""):
+    """Open the native macOS folder picker (via osascript) and return the
+    chosen path. Only works because the Streamlit server runs on the same Mac
+    as the browser. Returns (path, error_message); both empty on user cancel."""
+    initial_dir = os.path.expanduser((initial_dir or "").strip())
+    if not os.path.isdir(initial_dir):
+        for candidate in ("~/Documents/Overlay", "~/Documents", "~"):
+            candidate = os.path.expanduser(candidate)
+            if os.path.isdir(candidate):
+                initial_dir = candidate
+                break
+    # AppleScript strings use double quotes; escape any in the path.
+    escaped_dir = initial_dir.replace('"', '\\"')
+    script = (
+        "activate\n"
+        'POSIX path of (choose folder with prompt "Pilih folder bahan video" '
+        f'default location (POSIX file "{escaped_dir}"))'
+    )
+    try:
+        result = subprocess.run(
+            ["osascript", "-e", script],
+            capture_output=True,
+            text=True,
+            timeout=300,
+        )
+    except subprocess.TimeoutExpired:
+        return "", "Folder picker timed out."
+    if result.returncode != 0:
+        err = result.stderr.strip()
+        if "-128" in err or "canceled" in err.lower():
+            return "", ""  # user pressed Cancel — not an error
+        return "", f"Folder picker failed: {err[:200]}"
+    return result.stdout.strip().rstrip("/"), ""
+
+
+def saved_index(options_values, cfg_key, default_index=0):
+    """Index of the value remembered in config.ui, so form selections
+    survive a WebUI restart. Falls back when the saved value is gone."""
+    saved = config.ui.get(cfg_key, None)
+    if saved in options_values:
+        return options_values.index(saved)
+    return default_index
+
 
 st.set_page_config(
     page_title="MoneyPrinterTurbo",
@@ -60,17 +182,11 @@ system_locale = utils.get_system_locale()
 
 
 if "video_subject" not in st.session_state:
-    st.session_state["video_subject"] = ""
+    st.session_state["video_subject"] = config.ui.get("video_subject", "")
 if "video_script" not in st.session_state:
     st.session_state["video_script"] = ""
 if "video_terms" not in st.session_state:
     st.session_state["video_terms"] = ""
-if "video_script_prompt" not in st.session_state:
-    st.session_state["video_script_prompt"] = ""
-if "custom_system_prompt" not in st.session_state:
-    st.session_state["custom_system_prompt"] = llm.DEFAULT_SCRIPT_SYSTEM_PROMPT
-if "use_custom_system_prompt" not in st.session_state:
-    st.session_state["use_custom_system_prompt"] = False
 if "ui_language" not in st.session_state:
     st.session_state["ui_language"] = config.ui.get("language", system_locale)
 if "local_video_materials" not in st.session_state:
@@ -139,16 +255,44 @@ def get_all_songs():
     return songs
 
 
+def normalize_task_id(task_id):
+    """Validate a task id: either a server-generated UUID or a WebUI
+    date-time id like 2026-06-11_08-55-30 (optional -N suffix). Returns the
+    normalized id, or None when the value is unsafe to use in a path."""
+    task_id = str(task_id)
+    try:
+        return str(UUID(task_id))
+    except Exception:
+        pass
+    if re.fullmatch(r"\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2}(-\d+)?", task_id):
+        return task_id
+    return None
+
+
 def open_task_folder(task_id):
     try:
-        # task_id 应始终是服务端生成的 UUID。这里先做格式校验，避免异常值
-        # 通过路径拼接访问任务目录之外的位置，也避免后续打开目录时触发
+        # task_id 来自服务端（UUID）或 WebUI（日期时间）。先做格式校验，避免
+        # 异常值通过路径拼接访问任务目录之外的位置，也避免后续打开目录时触发
         # 平台 shell 对特殊字符的解释。
-        normalized_task_id = str(UUID(str(task_id)))
+        normalized_task_id = normalize_task_id(task_id)
+        if not normalized_task_id:
+            logger.warning(f"invalid task id: {task_id}")
+            return
+
+        # 若用户配置了输出目录且已复制完成，优先打开输出目录，方便查找成品。
+        output_root = (config.app.get("video_output_dir") or "").strip()
+        if output_root:
+            output_path = os.path.abspath(
+                os.path.join(os.path.expanduser(output_root), normalized_task_id)
+            )
+            if os.path.isdir(output_path):
+                webbrowser.open(f"file://{output_path}")
+                return
+
         tasks_root = os.path.abspath(os.path.join(root_dir, "storage", "tasks"))
         path = os.path.abspath(os.path.join(tasks_root, normalized_task_id))
 
-        # 即使 UUID 校验通过，也再次确认最终路径仍在任务根目录内，避免
+        # 即使格式校验通过，也再次确认最终路径仍在任务根目录内，避免
         # 未来调用方调整 task_id 来源时引入路径穿越风险。
         if not path.startswith(tasks_root + os.sep):
             logger.warning(f"invalid task folder path: {path}")
@@ -664,103 +808,67 @@ right_panel = panel[2]
 params = VideoParams(video_subject="")
 uploaded_files = []
 uploaded_audio_file = None
+recorded_audios = []
 
 with left_panel:
     with st.container(border=True):
         st.write(tr("Video Script Settings"))
-        params.video_subject = st.text_input(
-            tr("Video Subject"),
-            key="video_subject",
-        ).strip()
+        # Subject / Script / Keywords UI removed by user request (unused in
+        # their workflow). The pipeline features remain: the params keep their
+        # defaults (empty = clips-only video) and the API still accepts them.
+        params.video_subject = ""
+        params.video_script = ""
+        params.video_terms = ""
 
-        video_languages = [
-            (tr("Auto Detect"), ""),
-        ]
-        for code in support_locales:
-            video_languages.append((code, code))
-
-        selected_index = st.selectbox(
-            tr("Script Language"),
-            index=0,
-            options=range(
-                len(video_languages)
-            ),  # Use the index as the internal option value
-            format_func=lambda x: video_languages[x][
-                0
-            ],  # The label is displayed to the user
-        )
-        params.video_language = video_languages[selected_index][1]
-
-        with st.expander(tr("Advanced Script Settings"), expanded=False):
-            params.paragraph_number = st.slider(
-                tr("Script Paragraph Number"),
-                min_value=llm.MIN_SCRIPT_PARAGRAPH_NUMBER,
-                max_value=llm.MAX_SCRIPT_PARAGRAPH_NUMBER,
-                value=st.session_state.get("paragraph_number_input", 1),
-                key="paragraph_number_input",
+        count_cols = st.columns([0.65, 0.35], vertical_alignment="bottom")
+        with count_cols[0]:
+            video_count_options = [1, 2, 3, 4, 5]
+            params.video_count = st.selectbox(
+                tr("Number of Videos Generated Simultaneously"),
+                options=video_count_options,
+                index=saved_index(video_count_options, "video_count", 0),
             )
-            params.video_script_prompt = st.text_area(
-                tr("Custom Script Requirements"),
-                height=100,
-                max_chars=llm.MAX_SCRIPT_PROMPT_LENGTH,
-                placeholder=tr("Custom Script Requirements Placeholder"),
-                key="video_script_prompt",
+            config.ui["video_count"] = params.video_count
+        with count_cols[1]:
+            params.video_title_duration = st.number_input(
+                tr("Title Duration (s, 0 = full)"),
+                min_value=0,
+                max_value=600,
+                value=int(config.ui.get("video_title_duration", 0)),
+                step=1,
+            )
+            config.ui["video_title_duration"] = int(params.video_title_duration)
+
+        # One title + one voiceover recording per video. Each video uses its
+        # own recording (its length follows that recording); videos without a
+        # recording get a silent track of Max Video Duration seconds.
+        saved_titles = config.ui.get("video_titles", [])
+        if not isinstance(saved_titles, list):
+            saved_titles = []
+        params.video_titles = []
+        recorded_audios = []
+        for i in range(int(params.video_count)):
+            if params.video_count > 1:
+                st.markdown(f"**{tr('Video')} {i + 1}**")
+            title_value = st.text_input(
+                tr("Video Title (shown on video)"),
+                value=saved_titles[i] if i < len(saved_titles) else "",
+                key=f"video_title_input_{i}",
+                help=tr("Custom text burned into the top of the video. "
+                        "Leave empty for no title."),
             ).strip()
-
-            use_custom_system_prompt = st.checkbox(
-                tr("Use Custom System Prompt"),
-                help=tr("Use Custom System Prompt Help"),
-                key="use_custom_system_prompt",
+            params.video_titles.append(title_value)
+            rec = st.audio_input(
+                tr("Record Voiceover with Microphone"),
+                key=f"recorded_voiceover_{i}",
+                help=tr("Record narration directly in the browser. The "
+                        "recording becomes this video's audio track and the "
+                        "video length follows it. Leave empty for a silent "
+                        "video (length = Max Video Duration)."),
             )
-
-            if use_custom_system_prompt:
-                custom_system_prompt = st.text_area(
-                    tr("Custom System Prompt"),
-                    height=240,
-                    max_chars=llm.MAX_SCRIPT_SYSTEM_PROMPT_LENGTH,
-                    key="custom_system_prompt",
-                ).strip()
-                params.custom_system_prompt = custom_system_prompt
-            else:
-                params.custom_system_prompt = ""
-
-        if st.button(
-            tr("Generate Video Script and Keywords"), key="auto_generate_script"
-        ):
-            with st.spinner(tr("Generating Video Script and Keywords")):
-                script = llm.generate_script(
-                    video_subject=params.video_subject,
-                    language=params.video_language,
-                    paragraph_number=params.paragraph_number,
-                    video_script_prompt=params.video_script_prompt,
-                    custom_system_prompt=params.custom_system_prompt,
-                )
-                terms = llm.generate_terms(params.video_subject, script)
-                if "Error: " in script:
-                    st.error(tr(script))
-                elif "Error: " in terms:
-                    st.error(tr(terms))
-                else:
-                    st.session_state["video_script"] = script
-                    st.session_state["video_terms"] = ", ".join(terms)
-        params.video_script = st.text_area(
-            tr("Video Script"), value=st.session_state["video_script"], height=280
-        )
-        if st.button(tr("Generate Video Keywords"), key="auto_generate_terms"):
-            if not params.video_script:
-                st.error(tr("Please Enter the Video Subject"))
-                st.stop()
-
-            with st.spinner(tr("Generating Video Keywords")):
-                terms = llm.generate_terms(params.video_subject, params.video_script)
-                if "Error: " in terms:
-                    st.error(tr(terms))
-                else:
-                    st.session_state["video_terms"] = ", ".join(terms)
-
-        params.video_terms = st.text_area(
-            tr("Video Keywords"), value=st.session_state["video_terms"]
-        )
+            recorded_audios.append(rec)
+        config.ui["video_titles"] = params.video_titles
+        params.video_title = params.video_titles[0] if params.video_titles else ""
 
 with middle_panel:
     with st.container(border=True):
@@ -800,10 +908,42 @@ with middle_panel:
                 type=local_file_types + [file_type.upper() for file_type in local_file_types],
                 accept_multiple_files=True,
             )
+            if "local_folder_input" not in st.session_state:
+                st.session_state["local_folder_input"] = config.ui.get(
+                    "local_folder_path", ""
+                )
+
+            picker_error = ""
+            folder_cols = st.columns([0.75, 0.25], vertical_alignment="bottom")
+            # 先处理按钮再渲染输入框，这样选中的路径在同一次运行里就能显示。
+            with folder_cols[1]:
+                if st.button(
+                    tr("Browse…"),
+                    key="browse_local_folder",
+                    use_container_width=True,
+                ):
+                    picked, picker_error = pick_folder_with_finder(
+                        st.session_state["local_folder_input"]
+                    )
+                    if picked:
+                        st.session_state["local_folder_input"] = picked
+            with folder_cols[0]:
+                local_folder_path = st.text_input(
+                    tr("Or Local Folder Path"),
+                    key="local_folder_input",
+                    help=tr("Use every video/image in this folder. iPhone/HEVC clips are "
+                            "auto-converted to H.264. Leave the uploader empty to use this."),
+                )
+            if picker_error:
+                st.warning(picker_error)
+            st.session_state["local_folder_path"] = local_folder_path.strip()
+            config.ui["local_folder_path"] = local_folder_path.strip()
 
         selected_index = st.selectbox(
             tr("Video Concat Mode"),
-            index=1,
+            index=saved_index(
+                [v[1] for v in video_concat_modes], "video_concat_mode", 1
+            ),
             options=range(
                 len(video_concat_modes)
             ),  # Use the index as the internal option value
@@ -814,6 +954,7 @@ with middle_panel:
         params.video_concat_mode = VideoConcatMode(
             video_concat_modes[selected_index][1]
         )
+        config.ui["video_concat_mode"] = params.video_concat_mode.value
 
         # 视频转场模式
         video_transition_modes = [
@@ -828,11 +969,14 @@ with middle_panel:
             tr("Video Transition Mode"),
             options=range(len(video_transition_modes)),
             format_func=lambda x: video_transition_modes[x][0],
-            index=0,
+            index=saved_index(
+                [v[1] for v in video_transition_modes], "video_transition_mode", 0
+            ),
         )
         params.video_transition_mode = VideoTransitionMode(
             video_transition_modes[selected_index][1]
         )
+        config.ui["video_transition_mode"] = params.video_transition_mode.value
 
         video_aspect_ratios = [
             (tr("Portrait"), VideoAspect.portrait.value),
@@ -840,6 +984,9 @@ with middle_panel:
         ]
         selected_index = st.selectbox(
             tr("Video Ratio"),
+            index=saved_index(
+                [v[1] for v in video_aspect_ratios], "video_aspect", 0
+            ),
             options=range(
                 len(video_aspect_ratios)
             ),  # Use the index as the internal option value
@@ -848,15 +995,34 @@ with middle_panel:
             ],  # The label is displayed to the user
         )
         params.video_aspect = VideoAspect(video_aspect_ratios[selected_index][1])
+        config.ui["video_aspect"] = params.video_aspect.value
 
+        clip_duration_options = [2, 3, 4, 5, 6, 7, 8, 9, 10]
         params.video_clip_duration = st.selectbox(
-            tr("Clip Duration"), options=[2, 3, 4, 5, 6, 7, 8, 9, 10], index=1
+            tr("Clip Duration"),
+            options=clip_duration_options,
+            index=saved_index(clip_duration_options, "video_clip_duration", 1),
         )
-        params.video_count = st.selectbox(
-            tr("Number of Videos Generated Simultaneously"),
-            options=[1, 2, 3, 4, 5],
-            index=0,
+        config.ui["video_clip_duration"] = params.video_clip_duration
+        params.max_video_duration = st.number_input(
+            tr("Max Video Duration (seconds, 0 = no limit)"),
+            min_value=0,
+            max_value=600,
+            value=int(config.ui.get("max_video_duration", 0)),
+            step=5,
+            help=tr("Hard cap on the final video length. The voiceover is "
+                    "trimmed with a fade-out, so the video stops at exactly "
+                    "this duration even if the script is longer."),
         )
+        config.ui["max_video_duration"] = int(params.max_video_duration)
+        video_output_dir = st.text_input(
+            tr("Output Folder for Generated Videos"),
+            value=config.app.get("video_output_dir", ""),
+            help=tr("Finished videos are copied here into a folder named by "
+                    "date and time (e.g. 2026-06-11_08-55-30). Leave empty to "
+                    "keep them only in storage/tasks."),
+        )
+        config.app["video_output_dir"] = video_output_dir.strip()
 
         with st.expander(tr("Advanced Video Settings"), expanded=False):
             video_codec_options = [
@@ -883,293 +1049,47 @@ with middle_panel:
     with st.container(border=True):
         st.write(tr("Audio Settings"))
 
-        # 添加TTS服务器选择下拉框
-        tts_servers = [
-            (voice.NO_VOICE_NAME, tr("No Voice")),
-            ("azure-tts-v1", "Azure TTS V1"),
-            ("azure-tts-v2", "Azure TTS V2"),
-            ("siliconflow", "SiliconFlow TTS"),
-            ("gemini-tts", "Google Gemini TTS"),
-            ("mimo-tts", "Xiaomi MiMo TTS"),
-        ]
+        # TTS server / voice selection UI removed by user request (their flow
+        # uses mic recordings or clips-only videos). The TTS feature itself
+        # remains in the backend and via the API; an empty voice_name simply
+        # means no TTS is configured from the UI.
+        selected_tts_server = voice.NO_VOICE_NAME
 
-        # 获取保存的TTS服务器，默认为v1
-        saved_tts_server = config.ui.get("tts_server", "azure-tts-v1")
-        saved_tts_server_index = 0
-        for i, (server_value, _) in enumerate(tts_servers):
-            if server_value == saved_tts_server:
-                saved_tts_server_index = i
-                break
+        params.voice_name = ""
 
-        selected_tts_server_index = st.selectbox(
-            tr("TTS Servers"),
-            options=range(len(tts_servers)),
-            format_func=lambda x: tts_servers[x][1],
-            index=saved_tts_server_index,
-        )
-
-        selected_tts_server = tts_servers[selected_tts_server_index][0]
-        config.ui["tts_server"] = selected_tts_server
-
-        # 根据选择的TTS服务器获取声音列表
-        filtered_voices = []
-
-        if selected_tts_server == voice.NO_VOICE_NAME:
-            # 无配音是显式模式，只提供一个稳定 sentinel。这样普通 TTS 的空配置
-            # 不会被误判为静音，后端也能继续通过同一条音频/字幕流程生成视频。
-            filtered_voices = [voice.NO_VOICE_NAME]
-        elif selected_tts_server == "siliconflow":
-            # 获取硅基流动的声音列表
-            filtered_voices = voice.get_siliconflow_voices()
-        elif selected_tts_server == "gemini-tts":
-            # 获取Gemini TTS的声音列表
-            filtered_voices = voice.get_gemini_voices()
-        elif selected_tts_server == "mimo-tts":
-            # 获取 Xiaomi MiMo TTS 的预置音色列表
-            filtered_voices = voice.get_mimo_voices()
-        else:
-            # 获取Azure的声音列表
-            all_voices = voice.get_all_azure_voices(filter_locals=None)
-
-            # 根据选择的TTS服务器筛选声音
-            for v in all_voices:
-                if selected_tts_server == "azure-tts-v2":
-                    # V2版本的声音名称中包含"v2"
-                    if "V2" in v:
-                        filtered_voices.append(v)
-                else:
-                    # V1版本的声音名称中不包含"v2"
-                    if "V2" not in v:
-                        filtered_voices.append(v)
-
-        if selected_tts_server == voice.NO_VOICE_NAME:
-            friendly_names = {voice.NO_VOICE_NAME: tr("No Voice")}
-        else:
-            friendly_names = {
-                v: v.replace("Female", tr("Female"))
-                .replace("Male", tr("Male"))
-                .replace("Neural", "")
-                for v in filtered_voices
-            }
-
-        saved_voice_name = config.ui.get("voice_name", "")
-        saved_voice_name_index = 0
-
-        # 检查保存的声音是否在当前筛选的声音列表中
-        if saved_voice_name in friendly_names:
-            saved_voice_name_index = list(friendly_names.keys()).index(saved_voice_name)
-        else:
-            # 如果不在，则根据当前UI语言选择一个默认声音
-            for i, v in enumerate(filtered_voices):
-                if v.lower().startswith(st.session_state["ui_language"].lower()):
-                    saved_voice_name_index = i
-                    break
-
-        # 如果没有找到匹配的声音，使用第一个声音
-        if saved_voice_name_index >= len(friendly_names) and friendly_names:
-            saved_voice_name_index = 0
-
-        # 确保有声音可选
-        if friendly_names:
-            selected_friendly_name = st.selectbox(
-                tr("Speech Synthesis"),
-                options=list(friendly_names.values()),
-                index=min(saved_voice_name_index, len(friendly_names) - 1)
-                if friendly_names
-                else 0,
-            )
-
-            voice_name = list(friendly_names.keys())[
-                list(friendly_names.values()).index(selected_friendly_name)
-            ]
-            params.voice_name = voice_name
-            config.ui["voice_name"] = voice_name
-        else:
-            # 如果没有声音可选，显示提示信息
-            st.warning(
-                tr(
-                    "No voices available for the selected TTS server. Please select another server."
-                )
-            )
-            params.voice_name = ""
-            config.ui["voice_name"] = ""
-
-        # 无配音模式会生成静音占位音频，不展示试听按钮，避免用户误以为需要测试声音。
-        if (
-            friendly_names
-            and selected_tts_server != voice.NO_VOICE_NAME
-            and st.button(tr("Play Voice"))
-        ):
-            play_content = params.video_subject
-            if not play_content:
-                play_content = params.video_script
-            if not play_content:
-                play_content = tr("Voice Example")
-            with st.spinner(tr("Synthesizing Voice")):
-                temp_dir = utils.storage_dir("temp", create=True)
-                audio_file = os.path.join(temp_dir, f"tmp-voice-{str(uuid4())}.mp3")
-                sub_maker = voice.tts(
-                    text=play_content,
-                    voice_name=voice_name,
-                    voice_rate=params.voice_rate,
-                    voice_file=audio_file,
-                    voice_volume=params.voice_volume,
-                )
-                # if the voice file generation failed, try again with a default content.
-                if not sub_maker:
-                    play_content = "This is a example voice. if you hear this, the voice synthesis failed with the original content."
-                    sub_maker = voice.tts(
-                        text=play_content,
-                        voice_name=voice_name,
-                        voice_rate=params.voice_rate,
-                        voice_file=audio_file,
-                        voice_volume=params.voice_volume,
-                    )
-
-                if sub_maker and os.path.exists(audio_file):
-                    st.audio(audio_file, format="audio/mp3")
-                    if os.path.exists(audio_file):
-                        os.remove(audio_file)
-
-        # 当选择V2版本或者声音是V2声音时，显示服务区域和API key输入框
-        if selected_tts_server == "azure-tts-v2" or (
-            voice_name and voice.is_azure_v2_voice(voice_name)
-        ):
-            saved_azure_speech_region = config.azure.get("speech_region", "")
-            saved_azure_speech_key = config.azure.get("speech_key", "")
-            azure_speech_region = st.text_input(
-                tr("Speech Region"),
-                value=saved_azure_speech_region,
-                key="azure_speech_region_input",
-            )
-            azure_speech_key = st.text_input(
-                tr("Speech Key"),
-                value=saved_azure_speech_key,
-                type="password",
-                key="azure_speech_key_input",
-            )
-            config.azure["speech_region"] = azure_speech_region
-            config.azure["speech_key"] = azure_speech_key
-
-        # 当选择硅基流动时，显示API key输入框和说明信息
-        if selected_tts_server == "siliconflow" or (
-            voice_name and voice.is_siliconflow_voice(voice_name)
-        ):
-            saved_siliconflow_api_key = config.siliconflow.get("api_key", "")
-
-            siliconflow_api_key = st.text_input(
-                tr("SiliconFlow API Key"),
-                value=saved_siliconflow_api_key,
-                type="password",
-                key="siliconflow_api_key_input",
-            )
-
-            # 显示硅基流动的说明信息
-            st.info(
-                tr("SiliconFlow TTS Settings")
-                + ":\n"
-                + "- "
-                + tr("Speed: Range [0.25, 4.0], default is 1.0")
-                + "\n"
-                + "- "
-                + tr("Volume: Uses Speech Volume setting, default 1.0 maps to gain 0")
-            )
-
-            config.siliconflow["api_key"] = siliconflow_api_key
-
-        # 当选择 Xiaomi MiMo TTS 时，复用 MiMo LLM provider 的 API Key。
-        # 这样用户如果同时使用 MiMo 生成文案和语音，只需要维护一份密钥。
-        if selected_tts_server == "mimo-tts" or (
-            voice_name and voice.is_mimo_voice(voice_name)
-        ):
-            saved_mimo_api_key = config.app.get("mimo_api_key", "")
-
-            mimo_api_key = st.text_input(
-                tr("MiMo API Key"),
-                value=saved_mimo_api_key,
-                type="password",
-                key="mimo_tts_api_key_input",
-            )
-
-            st.info(
-                tr("MiMo TTS Settings")
-                + ":\n"
-                + "- "
-                + tr("Uses Xiaomi MiMo V2.5 TTS preset voices")
-                + "\n"
-                + "- "
-                + tr("Speed and volume are currently handled by the provider defaults")
-            )
-
-            config.app["mimo_api_key"] = mimo_api_key
-
+        voice_volume_options = [0.6, 0.8, 1.0, 1.2, 1.5, 2.0, 3.0, 4.0, 5.0]
         params.voice_volume = st.selectbox(
             tr("Speech Volume"),
-            options=[0.6, 0.8, 1.0, 1.2, 1.5, 2.0, 3.0, 4.0, 5.0],
-            index=2,
+            options=voice_volume_options,
+            index=saved_index(voice_volume_options, "voice_volume", 2),
         )
+        config.ui["voice_volume"] = params.voice_volume
 
+        voice_rate_options = [0.8, 0.9, 1.0, 1.1, 1.2, 1.3, 1.5, 1.8, 2.0]
         params.voice_rate = st.selectbox(
             tr("Speech Rate"),
-            options=[0.8, 0.9, 1.0, 1.1, 1.2, 1.3, 1.5, 1.8, 2.0],
-            index=2,
+            options=voice_rate_options,
+            index=saved_index(voice_rate_options, "voice_rate", 2),
         )
+        config.ui["voice_rate"] = params.voice_rate
 
-        custom_audio_file_types = ["mp3", "wav", "m4a", "aac", "flac", "ogg"]
-        uploaded_audio_file = st.file_uploader(
-            tr("Custom Audio File"),
-            type=custom_audio_file_types
-            + [file_type.upper() for file_type in custom_audio_file_types],
-            accept_multiple_files=False,
-            key="custom_audio_file_uploader",
-        )
-        if uploaded_audio_file:
-            st.audio(uploaded_audio_file, format="audio/mp3")
-            st.info(
-                tr(
-                    "Custom audio will be used directly. TTS synthesis will be skipped for this task."
-                )
-            )
+        # Custom Audio File uploader UI removed by user request; the backend
+        # still supports params.custom_audio_file via the API. The microphone
+        # recorders live in the Video Script Settings panel (one per video).
 
-        bgm_options = [
-            (tr("No Background Music"), ""),
-            (tr("Random Background Music"), "random"),
-            (tr("Custom Background Music"), "custom"),
-        ]
-        selected_index = st.selectbox(
-            tr("Background Music"),
-            index=1,
-            options=range(
-                len(bgm_options)
-            ),  # Use the index as the internal option value
-            format_func=lambda x: bgm_options[x][
-                0
-            ],  # The label is displayed to the user
-        )
-        # Get the selected background music type
-        params.bgm_type = bgm_options[selected_index][1]
-
-        # Show or hide components based on the selection
-        if params.bgm_type == "custom":
-            custom_bgm_file = st.text_input(
-                tr("Custom Background Music File"), key="custom_bgm_file_input"
-            )
-            if custom_bgm_file:
-                # 这里不直接用 os.path.exists 判断，因为用户常见输入是
-                # output000.mp3，这个文件名需要由服务层映射到 resource/songs
-                # 目录后再校验。服务层会统一限制目录和文件类型，避免任意路径读取。
-                params.bgm_file = custom_bgm_file.strip()
-                # st.write(f":red[已选择自定义背景音乐]：**{custom_bgm_file}**")
-        params.bgm_volume = st.selectbox(
-            tr("Background Music Volume"),
-            options=[0.0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1.0],
-            index=2,
-        )
+        # Background music UI removed by user request; the feature stays in the
+        # backend (API can still pass bgm_type/bgm_file). No BGM from the UI.
+        params.bgm_type = ""
+        params.bgm_volume = 0.2
 
 with right_panel:
     with st.container(border=True):
         st.write(tr("Subtitle Settings"))
-        params.subtitle_enabled = st.checkbox(tr("Enable Subtitles"), value=True)
+        params.subtitle_enabled = st.checkbox(
+            tr("Enable Subtitles"),
+            value=bool(config.ui.get("subtitle_enabled", True)),
+        )
+        config.ui["subtitle_enabled"] = params.subtitle_enabled
         font_names = get_all_fonts()
         saved_font_name = config.ui.get("font_name", "MicrosoftYaHeiBold.ttc")
         saved_font_name_index = 0
@@ -1232,9 +1152,18 @@ with right_panel:
 
         stroke_cols = st.columns([0.3, 0.7])
         with stroke_cols[0]:
-            params.stroke_color = st.color_picker(tr("Stroke Color"), "#000000")
+            params.stroke_color = st.color_picker(
+                tr("Stroke Color"), config.ui.get("stroke_color", "#000000")
+            )
+            config.ui["stroke_color"] = params.stroke_color
         with stroke_cols[1]:
-            params.stroke_width = st.slider(tr("Stroke Width"), 0.0, 10.0, 1.5)
+            params.stroke_width = st.slider(
+                tr("Stroke Width"),
+                0.0,
+                10.0,
+                float(config.ui.get("stroke_width", 1.5)),
+            )
+            config.ui["stroke_width"] = params.stroke_width
 
         subtitle_bg_cols = st.columns([0.4, 0.6])
         saved_subtitle_background_enabled = config.ui.get(
@@ -1345,8 +1274,20 @@ with right_panel:
 start_button = st.button(tr("Generate Video"), use_container_width=True, type="primary")
 if start_button:
     config.save_config()
-    task_id = str(uuid4())
-    if not params.video_subject and not params.video_script:
+    # Name task folders by date-time (down to the second) instead of a UUID so
+    # generated videos are easy to locate. Suffix on the rare same-second rerun.
+    task_id = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
+    tasks_root = os.path.join(utils.storage_dir("tasks", create=True))
+    suffix = 2
+    while os.path.exists(os.path.join(tasks_root, task_id)):
+        task_id = f"{datetime.now().strftime('%Y-%m-%d_%H-%M-%S')}-{suffix}"
+        suffix += 1
+    # 本地素材允许无脚本（生成纯剪辑视频）；线上素材源仍需脚本/关键词来搜索。
+    if (
+        params.video_source != "local"
+        and not params.video_subject
+        and not params.video_script
+    ):
         st.error(tr("Video Script and Subject Cannot Both Be Empty"))
         scroll_to_bottom()
         st.stop()
@@ -1366,7 +1307,22 @@ if start_button:
         scroll_to_bottom()
         st.stop()
 
-    if uploaded_audio_file:
+    if any(rec is not None for rec in recorded_audios):
+        # 每个视频一条录音；浏览器录音是 wav 格式。没有录音的视频留空字符串，
+        # 后端会为它生成 Max Video Duration 长度的静音轨。
+        task_dir = utils.task_dir(task_id)
+        params.custom_audio_files = []
+        for i, rec in enumerate(recorded_audios):
+            if rec is not None:
+                custom_audio_path = os.path.join(
+                    task_dir, f"custom-audio-{i + 1}.wav"
+                )
+                with open(custom_audio_path, "wb") as f:
+                    f.write(rec.getbuffer())
+                params.custom_audio_files.append(custom_audio_path)
+            else:
+                params.custom_audio_files.append("")
+    elif uploaded_audio_file:
         task_dir = utils.task_dir(task_id)
         # 上传文件名来自浏览器，不能直接拼到磁盘路径里；这里只保留扩展名，
         # 并使用固定文件名保存到当前任务目录，避免路径穿越或特殊字符问题。
@@ -1399,6 +1355,26 @@ if start_button:
                 )
         # 将已上传并保存到本地的视频素材写入会话，供后续只改文案时直接复用。
         st.session_state["local_video_materials"] = persisted_local_materials
+    elif params.video_source == "local" and st.session_state.get("local_folder_path"):
+        folder = st.session_state["local_folder_path"]
+        with st.spinner(tr("Preparing local folder (transcoding clips if needed)...")):
+            ingested, err = ingest_local_folder(folder)
+        if err:
+            st.error(err)
+            logger.error(err)
+            st.stop()
+        params.video_materials = []
+        persisted_local_materials = []
+        for path in ingested:
+            m = MaterialInfo()
+            m.provider = "local"
+            m.url = path
+            params.video_materials.append(m)
+            persisted_local_materials.append(
+                {"provider": "local", "url": path, "duration": 0}
+            )
+        st.session_state["local_video_materials"] = persisted_local_materials
+        logger.info(f"ingested {len(ingested)} materials from folder: {folder}")
     elif params.video_source == "local" and st.session_state["local_video_materials"]:
         # 当用户没有重新上传文件时，复用最近一次已经保存到磁盘的本地素材列表。
         params.video_materials = []

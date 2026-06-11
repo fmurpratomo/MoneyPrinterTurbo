@@ -1,6 +1,8 @@
 import math
 import os.path
 import re
+import shutil
+import subprocess
 from os import path
 
 from loguru import logger
@@ -14,24 +16,15 @@ from app.utils import utils
 
 
 def generate_script(task_id, params):
-    logger.info("\n\n## generating video script")
-    video_script = params.video_script.strip()
-    if not video_script:
-        video_script = llm.generate_script(
-            video_subject=params.video_subject,
-            language=params.video_language,
-            paragraph_number=params.paragraph_number,
-            video_script_prompt=params.video_script_prompt,
-            custom_system_prompt=params.custom_system_prompt,
-        )
-    else:
+    # AI script generation removed by user request: local clips are picked
+    # randomly, so generated narration added no value. Only a manually entered
+    # script is used; an empty script produces a clips-only video.
+    video_script = (params.video_script or "").strip()
+    if video_script:
+        logger.info("\n\n## using user-provided video script")
         logger.debug(f"video script: \n{video_script}")
-
-    if not video_script:
-        sm.state.update_task(task_id, state=const.TASK_STATE_FAILED)
-        logger.error("failed to generate video script.")
-        return None
-
+    else:
+        logger.info("\n\n## no script provided, generating a clips-only video")
     return video_script
 
 
@@ -125,6 +118,63 @@ def generate_audio(task_id, params, video_script):
             return None, None, None
         return custom_audio_file, audio_duration, None
 
+def create_silent_audio(task_id, duration, filename="audio.mp3"):
+    """Create a silent audio track used as the timeline for clips-only videos.
+    Returns the file path, or None on failure."""
+    audio_file = path.join(utils.task_dir(task_id), filename)
+    result = subprocess.run(
+        [
+            "ffmpeg", "-nostdin", "-y", "-loglevel", "error",
+            "-f", "lavfi", "-i", "anullsrc=r=44100:cl=stereo",
+            "-t", str(duration), "-q:a", "9", audio_file,
+        ],
+        capture_output=True,
+        text=True,
+    )
+    if result.returncode != 0 or not os.path.exists(audio_file):
+        logger.error(f"failed to create silent track: {result.stderr.strip()[:300]}")
+        return None
+    return audio_file
+
+
+def enforce_max_duration(task_id, params, audio_file, audio_duration, suffix=""):
+    """Cap the final video length at params.max_video_duration seconds.
+
+    The whole pipeline derives the video length from the voiceover audio, so
+    trimming the audio here (with a short fade-out to avoid an abrupt cut) is
+    enough to cap the combined video and the final render as well.
+    Returns the (possibly trimmed) audio file and its duration.
+    """
+    max_duration = getattr(params, "max_video_duration", 0) or 0
+    if max_duration <= 0 or audio_duration <= max_duration:
+        return audio_file, audio_duration
+
+    logger.info(
+        f"\n\n## enforcing max video duration: {max_duration}s "
+        f"(voiceover is {audio_duration}s)"
+    )
+    trimmed_file = path.join(utils.task_dir(task_id), f"audio-trimmed{suffix}.mp3")
+    fade = min(1.0, max_duration / 2)
+    result = subprocess.run(
+        [
+            "ffmpeg", "-nostdin", "-y", "-loglevel", "error",
+            "-i", audio_file,
+            "-t", str(max_duration),
+            "-af", f"afade=t=out:st={max_duration - fade}:d={fade}",
+            trimmed_file,
+        ],
+        capture_output=True,
+        text=True,
+    )
+    if result.returncode != 0 or not os.path.exists(trimmed_file):
+        logger.warning(
+            f"failed to trim audio to {max_duration}s, keeping full duration. "
+            f"ffmpeg: {result.stderr.strip()[:300]}"
+        )
+        return audio_file, audio_duration
+    return trimmed_file, max_duration
+
+
 def generate_subtitle(task_id, params, video_script, sub_maker, audio_file):
     '''
     Generate subtitle for the video script.
@@ -197,7 +247,7 @@ def get_video_materials(task_id, params, video_terms, audio_duration):
 
 
 def generate_final_videos(
-    task_id, params, downloaded_videos, audio_file, subtitle_path
+    task_id, params, downloaded_videos, audio_files, subtitle_paths, video_titles=None
 ):
     final_video_paths = []
     combined_video_paths = []
@@ -206,9 +256,22 @@ def generate_final_videos(
     )
     video_transition_mode = params.video_transition_mode
 
+    # 兼容单音频/单字幕调用：把字符串归一化成列表，按视频序号取各自的素材。
+    if isinstance(audio_files, str):
+        audio_files = [audio_files]
+    if isinstance(subtitle_paths, str):
+        subtitle_paths = [subtitle_paths]
+    if video_titles is None:
+        video_titles = [getattr(params, "video_title", "") or ""]
+
     _progress = 50
     for i in range(params.video_count):
         index = i + 1
+        audio_file = audio_files[i] if i < len(audio_files) else audio_files[-1]
+        subtitle_path = subtitle_paths[i] if i < len(subtitle_paths) else ""
+        params.video_title = (
+            video_titles[i] if i < len(video_titles) else ""
+        )
         combined_video_path = path.join(
             utils.task_dir(task_id), f"combined-{index}.mp4"
         )
@@ -222,6 +285,8 @@ def generate_final_videos(
             video_transition_mode=video_transition_mode,
             max_clip_duration=params.video_clip_duration,
             threads=params.n_threads,
+            video_index=i,
+            video_total=params.video_count,
         )
 
         _progress += 50 / params.video_count / 2
@@ -251,9 +316,9 @@ def start(task_id, params: VideoParams, stop_at: str = "video"):
     logger.info(f"start task: {task_id}, stop_at: {stop_at}")
     sm.state.update_task(task_id, state=const.TASK_STATE_PROCESSING, progress=5)
 
-    # 1. Generate script
+    # 1. Get the user-provided script (may be empty for a clips-only video)
     video_script = generate_script(task_id, params)
-    if not video_script or "Error: " in video_script:
+    if video_script and "Error: " in video_script:
         sm.state.update_task(task_id, state=const.TASK_STATE_FAILED)
         return
 
@@ -268,6 +333,13 @@ def start(task_id, params: VideoParams, stop_at: str = "video"):
     # 2. Generate terms
     video_terms = ""
     if params.video_source != "local":
+        if not video_script:
+            sm.state.update_task(task_id, state=const.TASK_STATE_FAILED)
+            logger.error(
+                "a video script is required when using stock video sources, "
+                "because search keywords are derived from it."
+            )
+            return
         video_terms = generate_terms(task_id, params, video_script)
         if not video_terms:
             sm.state.update_task(task_id, state=const.TASK_STATE_FAILED)
@@ -283,13 +355,76 @@ def start(task_id, params: VideoParams, stop_at: str = "video"):
 
     sm.state.update_task(task_id, state=const.TASK_STATE_PROCESSING, progress=20)
 
-    # 3. Generate audio
-    audio_file, audio_duration, sub_maker = generate_audio(
-        task_id, params, video_script
-    )
-    if not audio_file:
-        sm.state.update_task(task_id, state=const.TASK_STATE_FAILED)
-        return
+    # 3. Generate audio — one track per video. Each video can have its own
+    # voiceover recording (custom_audio_files); videos without one get a
+    # silent track of max_video_duration seconds.
+    video_count = params.video_count or 1
+    per_video_audio = [
+        f for f in (getattr(params, "custom_audio_files", None) or [])
+    ]
+    single_custom = getattr(params, "custom_audio_file", None)
+    fallback_duration = getattr(params, "max_video_duration", 0) or 30
+
+    audio_files = []
+    audio_durations = []
+    has_recording = []
+    sub_maker = None
+
+    if any(f and os.path.exists(f) for f in per_video_audio):
+        for i in range(video_count):
+            f = per_video_audio[i] if i < len(per_video_audio) else ""
+            has_recording.append(bool(f and os.path.exists(f)))
+            if f and os.path.exists(f):
+                dur = voice.get_audio_duration(f)
+                if dur <= 0:
+                    sm.state.update_task(task_id, state=const.TASK_STATE_FAILED)
+                    logger.error(f"failed to get duration of recording: {f}")
+                    return
+                f, dur = enforce_max_duration(
+                    task_id, params, f, dur, suffix=f"-{i + 1}"
+                )
+            else:
+                logger.info(
+                    f"video {i + 1}: no recording, using a "
+                    f"{fallback_duration}s silent track"
+                )
+                f = create_silent_audio(
+                    task_id, fallback_duration, f"audio-silent-{i + 1}.mp3"
+                )
+                dur = fallback_duration
+                if not f:
+                    sm.state.update_task(task_id, state=const.TASK_STATE_FAILED)
+                    return
+            audio_files.append(f)
+            audio_durations.append(dur)
+    elif video_script or (single_custom and os.path.exists(single_custom)):
+        audio_file, audio_duration, sub_maker = generate_audio(
+            task_id, params, video_script
+        )
+        if not audio_file:
+            sm.state.update_task(task_id, state=const.TASK_STATE_FAILED)
+            return
+        audio_file, audio_duration = enforce_max_duration(
+            task_id, params, audio_file, audio_duration
+        )
+        audio_files = [audio_file] * video_count
+        audio_durations = [audio_duration] * video_count
+    else:
+        # Clips-only videos: no narration to derive the length from, so use
+        # the max-duration setting (default 30s) and one shared silent track.
+        logger.info(
+            f"\n\n## no script/recording: using a {fallback_duration}s silent "
+            "track (set Max Video Duration to control the length)"
+        )
+        audio_file = create_silent_audio(task_id, fallback_duration, "audio.mp3")
+        if not audio_file:
+            sm.state.update_task(task_id, state=const.TASK_STATE_FAILED)
+            return
+        audio_files = [audio_file] * video_count
+        audio_durations = [fallback_duration] * video_count
+
+    audio_file = audio_files[0]
+    audio_duration = max(audio_durations)
 
     sm.state.update_task(task_id, state=const.TASK_STATE_PROCESSING, progress=30)
 
@@ -302,10 +437,30 @@ def start(task_id, params: VideoParams, stop_at: str = "video"):
         )
         return {"audio_file": audio_file, "audio_duration": audio_duration}
 
-    # 4. Generate subtitle
-    subtitle_path = generate_subtitle(
-        task_id, params, video_script, sub_maker, audio_file
-    )
+    # 4. Generate subtitle. Per-video recordings are transcribed with whisper
+    # (one .srt per video); the script/TTS path keeps its single subtitle.
+    if any(has_recording) and params.subtitle_enabled:
+        subtitle_paths = []
+        for i in range(video_count):
+            if not has_recording[i]:
+                subtitle_paths.append("")
+                continue
+            sp = path.join(utils.task_dir(task_id), f"subtitle-{i + 1}.srt")
+            logger.info(f"\n\n## transcribing recording {i + 1} with whisper")
+            subtitle.create(audio_file=audio_files[i], subtitle_file=sp)
+            if subtitle.file_to_subtitles(sp):
+                subtitle_paths.append(sp)
+            else:
+                logger.warning(
+                    f"whisper produced no usable subtitle for recording {i + 1}"
+                )
+                subtitle_paths.append("")
+        subtitle_path = subtitle_paths[0]
+    else:
+        subtitle_path = generate_subtitle(
+            task_id, params, video_script, sub_maker, audio_file
+        )
+        subtitle_paths = [subtitle_path] * video_count
 
     if stop_at == "subtitle":
         sm.state.update_task(
@@ -343,8 +498,11 @@ def start(task_id, params: VideoParams, stop_at: str = "video"):
         params.video_concat_mode = VideoConcatMode(params.video_concat_mode)
 
     # 6. Generate final videos
+    video_titles = getattr(params, "video_titles", None) or [
+        getattr(params, "video_title", "") or ""
+    ]
     final_video_paths, combined_video_paths = generate_final_videos(
-        task_id, params, downloaded_videos, audio_file, subtitle_path
+        task_id, params, downloaded_videos, audio_files, subtitle_paths, video_titles
     )
 
     if not final_video_paths:
@@ -354,6 +512,22 @@ def start(task_id, params: VideoParams, stop_at: str = "video"):
     logger.success(
         f"task {task_id} finished, generated {len(final_video_paths)} videos."
     )
+
+    # Copy the final videos into the user-configured output folder so they are
+    # easy to find outside of storage/tasks. Failures here must not fail the
+    # task — the videos already exist in the task directory.
+    output_root = (config.app.get("video_output_dir") or "").strip()
+    if output_root:
+        try:
+            dest_dir = path.join(path.expanduser(output_root), task_id)
+            os.makedirs(dest_dir, exist_ok=True)
+            for video_path in final_video_paths:
+                shutil.copy2(video_path, dest_dir)
+            logger.success(f"videos copied to output folder: {dest_dir}")
+        except Exception as e:
+            logger.warning(
+                f"failed to copy videos to output folder {output_root}: {e}"
+            )
 
     # 7. Cross-post to TikTok/Instagram (if enabled)
     cross_post_results = []

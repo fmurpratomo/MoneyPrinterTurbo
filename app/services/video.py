@@ -20,9 +20,10 @@ from moviepy import (
     TextClip,
     VideoFileClip,
     afx,
+    vfx,
 )
 from moviepy.video.tools.subtitles import SubtitlesClip
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image, ImageDraw, ImageFilter, ImageFont
 
 from app.config import config
 from app.models import const
@@ -497,6 +498,231 @@ def get_bgm_file(bgm_type: str = "random", bgm_file: str = ""):
     return ""
 
 
+def _render_tiktok_subtitle_image(
+    phrase: str,
+    video_width: int,
+    font_size: int,
+    text_color: str = "#FFFFFF",
+):
+    """Render one subtitle phrase in TikTok style: bold uppercase white text
+    with a black outline. Returns an RGBA numpy array (or None for empty
+    text)."""
+    words = [w.upper() for w in phrase.strip().split() if w]
+    if not words:
+        return None
+
+    font_path = os.path.join(utils.font_dir(), "Anton-Regular.ttf")
+    if not os.path.exists(font_path):
+        font_path = "/System/Library/Fonts/Supplemental/Impact.ttf"
+    font = ImageFont.truetype(font_path, font_size)
+    stroke_w = max(2, int(font_size * 0.08))
+    space_w = font.getlength(" ") + int(font_size * 0.12)
+    max_w = video_width * 0.9
+
+    # Greedy wrap into lines that fit 90% of the frame width.
+    lines = [[]]
+    cur_w = 0.0
+    for idx, w in enumerate(words):
+        ww = font.getlength(w)
+        add = ww if not lines[-1] else ww + space_w
+        if lines[-1] and cur_w + add > max_w:
+            lines.append([])
+            cur_w = 0.0
+            add = ww
+        lines[-1].append((idx, w))
+        cur_w += add
+
+    line_step = int(font_size * 1.35)
+    pad = stroke_w * 2 + int(font_size * 0.35)
+    canvas_h = line_step * len(lines) + pad * 2
+    canvas = Image.new("RGBA", (int(video_width), canvas_h), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(canvas)
+
+    y = pad
+    for line in lines:
+        total_w = sum(font.getlength(w) for _, w in line) + space_w * (len(line) - 1)
+        x = (video_width - total_w) / 2
+        for idx, w in line:
+            draw.text(
+                (x, y), w, font=font, fill=text_color,
+                stroke_width=stroke_w, stroke_fill="#000000",
+            )
+            x += font.getlength(w) + space_w
+        y += line_step
+
+    return np.array(canvas)
+
+
+def _split_title_lines(words, max_lines=3):
+    """Distribute words over up to max_lines lines, balancing by character
+    count while preserving word order."""
+    n_lines = min(max_lines, len(words))
+    lines = []
+    i = 0
+    for li in range(n_lines):
+        if li == n_lines - 1:
+            lines.append(" ".join(words[i:]))
+            break
+        remaining_lines = n_lines - li
+        target = sum(len(w) for w in words[i:]) / remaining_lines
+        cur = [words[i]]
+        cur_len = len(words[i])
+        i += 1
+        while (len(words) - i) > (remaining_lines - 1) and cur_len < target:
+            cur_len += len(words[i])
+            cur.append(words[i])
+            i += 1
+        lines.append(" ".join(cur))
+    return lines
+
+
+def _render_stacked_title_image(
+    text: str,
+    video_width: int,
+    max_line_font: int = 0,
+    margin_ratio: float = 0.03,
+    accent_color: str = "#E8A63D",
+    base_color: str = "#FFFFFF",
+):
+    """Render the video title in a stacked 'impact' style: up to 3 uppercase
+    lines, each scaled independently to span the full video width minus a
+    small margin, the middle line in an accent color, with a soft dark glow.
+    Returns an RGBA numpy array (or None for empty text)."""
+    words = [w for w in text.split() if w]
+    if not words:
+        return None
+    lines = [line.upper() for line in _split_title_lines(words, max_lines=3)]
+    accent_idx = len(lines) // 2
+
+    title_font = os.path.join(utils.font_dir(), "Anton-Regular.ttf")
+    if not os.path.exists(title_font):
+        title_font = "/System/Library/Fonts/Supplemental/Impact.ttf"
+
+    target_width = int(video_width * (1 - 2 * margin_ratio))
+
+    # Per-line font size so every line spans the target width (probe at a
+    # fixed size, then scale). Cap so a very short line doesn't get absurd.
+    probe = ImageFont.truetype(title_font, 100)
+    fonts = []
+    for line in lines:
+        bb = probe.getbbox(line)
+        line_w = max(1, bb[2] - bb[0])
+        size = int(100 * target_width / line_w)
+        if max_line_font > 0:
+            size = min(size, max_line_font)
+        fonts.append(ImageFont.truetype(title_font, max(24, size)))
+
+    max_size = max(f.size for f in fonts)
+    pad = int(max_size * 0.5)  # headroom for the blurred glow
+    measured = [f.getbbox(line) for f, line in zip(fonts, lines)]
+    line_heights = [bb[3] - bb[1] for bb in measured]
+    gaps = [int(f.size * 0.10) for f in fonts]
+    canvas_w = int(video_width)
+    canvas_h = sum(line_heights) + sum(gaps[:-1]) + pad * 2
+
+    text_layer = Image.new("RGBA", (canvas_w, canvas_h), (0, 0, 0, 0))
+    shadow_layer = Image.new("RGBA", (canvas_w, canvas_h), (0, 0, 0, 0))
+    draw_text = ImageDraw.Draw(text_layer)
+    draw_shadow = ImageDraw.Draw(shadow_layer)
+
+    y = pad
+    for i, (line, font, bb) in enumerate(zip(lines, fonts, measured)):
+        x = (canvas_w - (bb[2] - bb[0])) // 2 - bb[0]
+        draw_y = y - bb[1]  # align by bbox top for consistent stacking
+        color = accent_color if i == accent_idx else base_color
+        draw_shadow.text((x, draw_y + int(font.size * 0.04)), line,
+                         font=font, fill=(0, 0, 0, 255))
+        draw_text.text((x, draw_y), line, font=font, fill=color)
+        y += (bb[3] - bb[1]) + gaps[i]
+
+    shadow = shadow_layer.filter(
+        ImageFilter.GaussianBlur(radius=max(4, max_size * 0.12))
+    )
+    # Stack the shadow twice so the glow reads over bright footage.
+    out = Image.alpha_composite(shadow, shadow)
+    out = Image.alpha_composite(out, text_layer)
+    return np.array(out)
+
+
+def fit_clip_with_blur_background(clip, video_width: int, video_height: int):
+    """Fit a clip whose aspect ratio differs from the target frame.
+
+    Instead of black bars, the empty area is filled with a zoomed, blurred copy
+    of the same clip (TikTok/Reels/Shorts style). This is what converts a
+    landscape clip into a clean full-frame portrait video and vice-versa.
+    """
+    clip_w, clip_h = clip.size
+
+    # Foreground: scale to fit entirely inside the frame ("contain"), centered.
+    fit_scale = min(video_width / clip_w, video_height / clip_h)
+    fg = clip.resized(
+        new_size=(round(clip_w * fit_scale), round(clip_h * fit_scale))
+    ).with_position("center")
+
+    # Background: scale to cover the whole frame, center-crop, then blur.
+    cover_scale = max(video_width / clip_w, video_height / clip_h)
+    bg = clip.resized(new_size=(round(clip_w * cover_scale), round(clip_h * cover_scale)))
+    bg = bg.with_effects(
+        [vfx.Crop(width=video_width, height=video_height,
+                  x_center=bg.w / 2, y_center=bg.h / 2)]
+    )
+
+    # Cheap, strong blur: shrink each frame, gaussian-blur it, then scale back up.
+    small_w = max(16, video_width // 8)
+    small_h = max(16, video_height // 8)
+
+    def _blur(frame):
+        img = Image.fromarray(frame).resize((small_w, small_h), Image.BILINEAR)
+        img = img.filter(ImageFilter.GaussianBlur(radius=6))
+        img = img.resize((video_width, video_height), Image.BILINEAR)
+        return np.array(img)
+
+    bg = bg.image_transform(_blur)
+
+    composite = CompositeVideoClip([bg, fg], size=(video_width, video_height))
+    return composite.with_duration(clip.duration)
+
+
+def _partition_subclips_for_video(
+    subclipped_items: List[SubClippedVideoClip],
+    video_index: int,
+    video_total: int,
+):
+    """Split the subclip pool so each of the N generated videos gets its own
+    disjoint share of footage instead of a reshuffle of the same clips.
+
+    Subclips are dealt round-robin within each source file: video i takes that
+    source's chunks i, i+N, i+2N, ... so every video still gets variety from
+    all sources. The remaining subclips are returned separately as fallback,
+    used only when this video's own share cannot fill the audio duration.
+    Returns (own_items, fallback_items).
+    """
+    if video_total <= 1:
+        return subclipped_items, []
+
+    grouped: dict[str, list[SubClippedVideoClip]] = {}
+    for item in subclipped_items:
+        grouped.setdefault(item.source_file_path, []).append(item)
+
+    own_items, fallback_items = [], []
+    for items in grouped.values():
+        for j, item in enumerate(items):
+            if j % video_total == video_index % video_total:
+                own_items.append(item)
+            else:
+                fallback_items.append(item)
+
+    if not own_items:
+        # Fewer subclips than videos requested: reuse is unavoidable.
+        own_items, fallback_items = fallback_items, []
+
+    logger.info(
+        f"video {video_index + 1}/{video_total}: "
+        f"{len(own_items)} own subclips, {len(fallback_items)} fallback subclips"
+    )
+    return own_items, fallback_items
+
+
 def combine_videos(
     combined_video_path: str,
     video_paths: List[str],
@@ -506,6 +732,8 @@ def combine_videos(
     video_transition_mode: VideoTransitionMode = None,
     max_clip_duration: int = 5,
     threads: int = 2,
+    video_index: int = 0,
+    video_total: int = 1,
 ) -> str:
     audio_clip = AudioFileClip(audio_file)
     try:
@@ -557,11 +785,20 @@ def combine_videos(
             if video_concat_mode.value == VideoConcatMode.sequential.value:
                 break
 
+    own_items, fallback_items = _partition_subclips_for_video(
+        subclipped_items, video_index, video_total
+    )
+    # Prioritize within each tier separately so fallback clips (footage that
+    # belongs to the other generated videos) never jump ahead of this video's
+    # own share.
     subclipped_items = _prioritize_unique_source_clips(
-        subclipped_items=subclipped_items,
+        subclipped_items=own_items,
+        concat_mode=video_concat_mode,
+    ) + _prioritize_unique_source_clips(
+        subclipped_items=fallback_items,
         concat_mode=video_concat_mode,
     )
-        
+
     logger.debug(f"total subclipped items: {len(subclipped_items)}")
     
     # Add downloaded clips over and over until the duration of the audio (max_duration) has been reached
@@ -581,6 +818,12 @@ def combine_videos(
                 subclipped_item.start_time, subclipped_item.end_time
             )
             clip_duration = clip.duration
+            # Trim the last clip to the remaining time so the video matches the
+            # audio length exactly instead of overshooting by up to one clip.
+            remaining_duration = audio_duration - video_duration
+            if clip_duration > remaining_duration > 0:
+                clip = clip.subclipped(0, remaining_duration)
+                clip_duration = clip.duration
             # Not all videos are same size, so we need to resize them
             clip_w, clip_h = clip.size
             if clip_w != video_width or clip_h != video_height:
@@ -591,17 +834,11 @@ def combine_videos(
                 if clip_ratio == video_ratio:
                     clip = clip.resized(new_size=(video_width, video_height))
                 else:
-                    if clip_ratio > video_ratio:
-                        scale_factor = video_width / clip_w
-                    else:
-                        scale_factor = video_height / clip_h
-
-                    new_width = int(clip_w * scale_factor)
-                    new_height = int(clip_h * scale_factor)
-
-                    background = ColorClip(size=(video_width, video_height), color=(0, 0, 0)).with_duration(clip_duration)
-                    clip_resized = clip.resized(new_size=(new_width, new_height)).with_position("center")
-                    clip = CompositeVideoClip([background, clip_resized])
+                    # Aspect mismatch (e.g. landscape clip into a portrait video):
+                    # fill the frame with a blurred copy instead of black bars.
+                    clip = fit_clip_with_blur_background(
+                        clip, video_width, video_height
+                    )
                     
             shuffle_side = random.choice(["left", "right", "top", "bottom"])
             if transition_value in (None, VideoTransitionMode.none.value):
@@ -833,84 +1070,17 @@ def generate_video(
         return params.text_background_color
 
     def create_text_clip(subtitle_item):
-        params.font_size = int(params.font_size)
-        params.stroke_width = int(params.stroke_width)
+        # TikTok-style subtitles (per user's reference image): bold uppercase
+        # white text with black outline, middle word boxed in red. Rendered
+        # with PIL for full control; subtitle color/background settings from
+        # the UI no longer apply (font size still does).
         phrase = subtitle_item[1]
-        max_width = video_width * 0.9
-        wrapped_txt, txt_height = wrap_text(
-            phrase, max_width=max_width, font=font_path, fontsize=params.font_size
+        sub_img = _render_tiktok_subtitle_image(
+            phrase, video_width=video_width, font_size=int(params.font_size)
         )
-        interline = int(params.font_size * 0.25)
-        line_count = wrapped_txt.count("\n") + 1
-        vertical_padding = int(params.font_size * 0.35)
-        # MoviePy 在 `method=label` 下会自动收缩文本框高度，遇到多行字幕、
-        # 描边或背景色时，容易把最后一行的下半部分裁掉。这里显式传入
-        # 一个更保守的高度，把行间距和额外上下留白一并算进去，保证字幕
-        # 背景框与文字本身都能完整渲染出来。
-        clip_h = int(txt_height + vertical_padding + (interline * line_count))
-        bg_color = resolve_subtitle_background_color()
-        rounded_bg_enabled = bool(
-            getattr(params, "rounded_subtitle_background", False) and bg_color
-        )
-
-        if rounded_bg_enabled:
-            # 圆角背景需要贴合文字宽度，而不是沿用 90% 视频宽度。这里先用
-            # PIL 测量最长一行文字，再加水平内边距，避免短字幕出现过宽底板。
-            try:
-                font = ImageFont.truetype(font_path, params.font_size)
-                text_w = max(
-                    int(font.getbbox(line)[2] - font.getbbox(line)[0])
-                    for line in wrapped_txt.split("\n")
-                )
-            except Exception as exc:
-                logger.warning(
-                    f"failed to measure subtitle text width, fallback to max width: {str(exc)}"
-                )
-                text_w = int(max_width)
-
-            pad_x = int(params.font_size * 0.6)
-            box_w = max(1, min(int(max_width), text_w + 2 * pad_x))
-            radius = max(8, int(params.font_size * 0.4))
-            text_clip = TextClip(
-                text=wrapped_txt,
-                font=font_path,
-                font_size=params.font_size,
-                color=params.text_fore_color,
-                bg_color=None,
-                stroke_color=params.stroke_color,
-                stroke_width=params.stroke_width,
-                interline=interline,
-                size=(box_w, clip_h),
-                text_align="center",
-            )
-            bg_clip = _rounded_subtitle_background_clip(
-                width=box_w,
-                height=clip_h,
-                color=bg_color,
-                alpha=140,
-                radius=radius,
-            )
-            _clip = CompositeVideoClip(
-                [bg_clip, text_clip.with_position("center")],
-                size=(box_w, clip_h),
-            )
-        else:
-            size = (
-                int(max_width),
-                clip_h,
-            )
-            _clip = TextClip(
-                text=wrapped_txt,
-                font=font_path,
-                font_size=params.font_size,
-                color=params.text_fore_color,
-                bg_color=bg_color,
-                stroke_color=params.stroke_color,
-                stroke_width=params.stroke_width,
-                interline=interline,
-                size=size,
-                text_align="center",
-            )
+        if sub_img is None:
+            return None
+        _clip = ImageClip(sub_img, transparent=True)
         duration = subtitle_item[0][1] - subtitle_item[0][0]
         _clip = _clip.with_start(subtitle_item[0][0])
         _clip = _clip.with_end(subtitle_item[0][1])
@@ -952,8 +1122,36 @@ def generate_video(
         text_clips = []
         for item in sub.subtitles:
             clip = create_text_clip(subtitle_item=item)
-            text_clips.append(clip)
+            if clip is not None:
+                text_clips.append(clip)
         video_clip = CompositeVideoClip([video_clip, *text_clips])
+
+    # Custom title text, burned in as a stacked uppercase headline (one word
+    # per line, middle word accented in gold, soft dark glow) — see
+    # _render_stacked_title_image.
+    title_text = (getattr(params, "video_title", "") or "").strip()
+    if title_text:
+        title_duration = getattr(params, "video_title_duration", 0) or 0
+        if title_duration <= 0 or title_duration > video_clip.duration:
+            title_duration = video_clip.duration
+
+        title_img = _render_stacked_title_image(
+            title_text,
+            video_width=video_width,
+            max_line_font=int(video_height * 0.16),
+        )
+        if title_img is not None:
+            title_clip = (
+                ImageClip(title_img, transparent=True)
+                .with_start(0)
+                .with_duration(title_duration)
+            )
+            # Center the block around ~38% of the frame height, like the
+            # reference style (upper-middle placement).
+            title_y = max(0, int(video_height * 0.38 - title_img.shape[0] / 2))
+            title_clip = title_clip.with_position(("center", title_y))
+            logger.info(f"  ⑥ title: {title_text} ({title_duration:.1f}s)")
+            video_clip = CompositeVideoClip([video_clip, title_clip])
 
     bgm_file = get_bgm_file(bgm_type=params.bgm_type, bgm_file=params.bgm_file)
     if bgm_file:

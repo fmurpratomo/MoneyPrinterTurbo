@@ -1433,6 +1433,23 @@ def get_audio_duration(target: Union[str, SubMaker]) -> float:
         return _get_audio_duration_from_submaker(target)
     elif isinstance(target, str) and target.endswith(".mp3"):
         return _get_audio_duration_from_mp3(target)
+    elif isinstance(target, str) and os.path.isfile(target):
+        # 自定义音频不一定是 mp3（例如麦克风录音是 wav），用 ffprobe 兜底。
+        try:
+            result = subprocess.run(
+                [
+                    "ffprobe", "-v", "error",
+                    "-show_entries", "format=duration",
+                    "-of", "csv=p=0", target,
+                ],
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+            return float(result.stdout.strip())
+        except Exception as e:
+            logger.error(f"failed to probe audio duration: {target}, {e}")
+            return 0.0
     else:
         logger.error(f"Invalid target type: {type(target)}")
         return 0.0

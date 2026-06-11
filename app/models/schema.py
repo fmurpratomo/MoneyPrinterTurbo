@@ -78,6 +78,19 @@ class VideoParams(BaseModel):
     video_transition_mode: Optional[VideoTransitionMode] = None
     video_clip_duration: Optional[int] = 5
     video_count: Optional[int] = 1
+    # Hard cap on the final video length in seconds. 0 = no limit (length
+    # follows the voiceover audio). When set, audio and video are trimmed
+    # to this duration even if the script/voiceover is longer.
+    max_video_duration: Optional[int] = 0
+    # Custom title text burned into the video (top-center, subtitle styling at
+    # 1.5x size). Empty = no title.
+    video_title: Optional[str] = ""
+    # How long the title stays on screen, in seconds. 0 = entire video.
+    video_title_duration: Optional[int] = 0
+    # Per-video overrides when video_count > 1: one title and one custom audio
+    # file per generated video. Falls back to video_title/custom_audio_file.
+    video_titles: Optional[List[str]] = None
+    custom_audio_files: Optional[List[str]] = None
 
     video_source: Optional[str] = "pexels"
     video_materials: Optional[List[MaterialInfo]] = (
