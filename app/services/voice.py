@@ -1321,8 +1321,14 @@ def _write_subtitle_items(sub_items: list[str], subtitle_file: str) -> bool:
 def _build_subtitle_items_from_edge_cues(
     sub_maker: SubMaker, script_lines: list[str]
 ) -> tuple[list[str], list[dict]]:
-    # Aggregate edge_tts 7.x fine-grained cues into SRT segments by script lines.
-    # Also align cues to words for karaoke highlighting.
+    """Aggregate edge_tts 7.x fine-grained cues into SRT segments by script
+    lines. Accumulates cues until a complete script line is matched, then
+    emits an SRT subtitle item and aligns cues to words for karaoke
+    highlighting.
+
+    Returns a tuple of (sub_items, word_meta) where sub_items is a list of
+    formatted SRT subtitle strings and word_meta is a list of dicts with
+    'phrase_idx' and 'words' keys for karaoke word-level timing."""
     formatter = _build_subtitle_formatter()
     sub_items = []
     word_meta = []
@@ -1449,7 +1455,7 @@ def create_subtitle(sub_maker: SubMaker, text: str, subtitle_file: str):
             sidecar_file = os.path.splitext(subtitle_file)[0] + ".words.json"
             try:
                 with open(sidecar_file, "w", encoding="utf-8") as f:
-                    json.dump(word_meta, f, ensure_ascii=False)
+                    json.dump(word_meta, f, ensure_ascii=False, indent=2)
                 logger.info(f"word timings sidecar created: {sidecar_file}")
             except Exception as e:
                 logger.warning(f"failed to write word timings sidecar: {e}")

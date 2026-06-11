@@ -498,15 +498,21 @@ def get_bgm_file(bgm_type: str = "random", bgm_file: str = ""):
     return ""
 
 
+# Karaoke highlight pill color, sampled from the user's reference video.
+KARAOKE_PILL_COLOR = "#F9044D"
+
+
 def _render_tiktok_subtitle_image(
     phrase: str,
     video_width: int,
     font_size: int,
     text_color: str = "#FFFFFF",
+    highlight_idx: int = None,
 ):
     """Render one subtitle phrase in TikTok style: bold uppercase white text
     with a black outline. Returns an RGBA numpy array (or None for empty
-    text)."""
+    text). When highlight_idx is set, the word at that index gets an opaque
+    pink rounded pill behind it (karaoke highlight)."""
     words = [w.upper() for w in phrase.strip().split() if w]
     if not words:
         return None
@@ -543,6 +549,14 @@ def _render_tiktok_subtitle_image(
         total_w = sum(font.getlength(w) for _, w in line) + space_w * (len(line) - 1)
         x = (video_width - total_w) / 2
         for idx, w in line:
+            if idx == highlight_idx:
+                bbox = draw.textbbox((x, y), w, font=font, stroke_width=stroke_w)
+                p = int(font_size * 0.18)
+                draw.rounded_rectangle(
+                    [bbox[0] - p, bbox[1] - p, bbox[2] + p, bbox[3] + p],
+                    radius=int(font_size * 0.25),
+                    fill=KARAOKE_PILL_COLOR,
+                )
             draw.text(
                 (x, y), w, font=font, fill=text_color,
                 stroke_width=stroke_w, stroke_fill="#000000",
