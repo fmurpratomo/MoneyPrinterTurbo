@@ -202,7 +202,7 @@ def is_mimo_voice(voice_name: str):
 
 def is_no_voice(voice_name: str | None) -> bool:
     """
-    判断用户是否明确选择了“无配音”模式。
+    判断用户是否明确选择了"无配音"模式。
 
     这里刻意不把空字符串当成无配音：空 voice 更可能是配置损坏、旧版本
     WebUI 状态丢失或接口参数缺失。只有明确的 sentinel 才进入静音分支，
@@ -250,7 +250,7 @@ def estimate_no_voice_duration(text: str) -> float:
 
 def generate_silent_audio(duration_seconds: float, output_file: str) -> bool:
     """
-    生成 MP3 静音音频，作为“无配音”模式的时间轴占位。
+    生成 MP3 静音音频，作为"无配音"模式的时间轴占位。
 
     使用 FFmpeg 的 anullsrc 直接生成静音，比先构造临时 WAV 再转码更少中间
     文件。失败时返回 False，让上层按普通 TTS 失败路径处理并记录日志。
@@ -437,7 +437,7 @@ def populate_legacy_submaker_with_full_text(
     audio_duration_100ns = max(int(audio_duration_seconds * 10000000), 1)
 
     # Gemini / SiliconFlow 这类路径拿不到逐词边界时，仍然尽量沿用项目
-    # 原来的“按标点断句 + 按字符数比例分配时长”的策略。这样既能让
+    # 原来的"按标点断句 + 按字符数比例分配时长"的策略。这样既能让
     # create_subtitle() 匹配脚本断句，也能避免再次回退 Whisper。
     sentences = utils.split_string_by_punctuations(normalized_text)
     if not sentences:
@@ -618,7 +618,7 @@ def stream_edge_tts_chunks(
             on_chunk(chunk)
 
     # 这里显式创建独立事件循环，而不是复用外部上下文，目的是避免
-    # 在同步调用栈里遇到“当前线程没有事件循环”或跨线程复用循环的问题。
+    # 在同步调用栈里遇到"当前线程没有事件循环"或跨线程复用循环的问题。
     loop = asyncio.new_event_loop()
     try:
         if timeout_seconds:
@@ -1206,7 +1206,7 @@ def _match_script_line(script_lines: list[str], current_text: str, sub_index: in
     """
     尝试把当前累计的字幕文本，与脚本中的某一条标准断句匹配起来。
 
-    这里复用了项目原有的“按标点拆脚本，再逐段比对”的思路：
+    这里复用了项目原有的"按标点拆脚本，再逐段比对"的思路：
     1. 优先精确匹配；
     2. 再做一次去标点和 Markdown `_` 格式符后的匹配；
     3. 最后做一次阿拉伯语字符形态归一化匹配。
@@ -1244,7 +1244,7 @@ def _normalize_word_for_alignment(text: str) -> str:
     return re.sub(r"[_\W]+", "", text).casefold()
 
 
-def _align_cues_to_words(phrase_text: str, cues: list) -> Union[list, None]:
+def _align_cues_to_words(phrase_text: str, cues: list[tuple[str, float, float]]) -> Union[list, None]:
     """
     把一条字幕短语消费掉的 TTS cues 对齐到短语的逐词时间轴。
 
@@ -1320,26 +1320,16 @@ def _write_subtitle_items(sub_items: list[str], subtitle_file: str) -> bool:
 
 def _build_subtitle_items_from_edge_cues(
     sub_maker: SubMaker, script_lines: list[str]
-) -> list[str]:
-    """
-    将 edge_tts 7.x 的细粒度 `cues` 聚合为按脚本断句的 SRT 片段。
-
-    背景：
-    edge_tts 7.x 的 `SubMaker.get_srt()` 更偏向逐词/逐短语的时间轴。
-    对英文做逐词高亮尚可，但中文短视频字幕如果直接照搬，会出现
-    “金钱 / 是 / 一种 / 社会 / 工具” 这种阅读体验很差的效果。
-
-    实现策略：
-    1. 逐个消费 cues 中的 `content`；
-    2. 累积成一段候选文本；
-    3. 当候选文本与脚本里当前目标断句匹配时，收敛为一个完整字幕段；
-    4. 使用第一条 cue 的开始时间和最后一条 cue 的结束时间，保证时间轴连续。
-    """
+) -> tuple[list[str], list[dict]]:
+    # Aggregate edge_tts 7.x fine-grained cues into SRT segments by script lines.
+    # Also align cues to words for karaoke highlighting.
     formatter = _build_subtitle_formatter()
     sub_items = []
+    word_meta = []
     sub_index = 0
     current_text = ""
     current_start_time = None
+    current_cues = []
 
     for cue in sub_maker.cues:
         cue_text = unescape(cue.content)
@@ -1348,6 +1338,9 @@ def _build_subtitle_items_from_edge_cues(
 
         current_end_time = int(cue.end.total_seconds() * 10000000)
         current_text += cue_text
+        current_cues.append(
+            (cue_text, cue.start.total_seconds(), cue.end.total_seconds())
+        )
 
         matched_text = _match_script_line(script_lines, current_text, sub_index)
         if not matched_text:
@@ -1362,15 +1355,19 @@ def _build_subtitle_items_from_edge_cues(
                 sub_text=matched_text,
             )
         )
+        words = _align_cues_to_words(matched_text, current_cues)
+        if words:
+            word_meta.append({"phrase_idx": sub_index, "words": words})
         current_text = ""
         current_start_time = None
+        current_cues = []
 
     if current_text.strip():
         logger.warning(
             f"edge cues still have unmatched text after aggregation: {current_text}"
         )
 
-    return sub_items
+    return sub_items, word_meta
 
 
 def _build_subtitle_items_from_legacy_submaker(
@@ -1430,8 +1427,11 @@ def create_subtitle(sub_maker: SubMaker, text: str, subtitle_file: str):
     text = _format_text(text)
     script_lines = utils.split_string_by_punctuations(text)
     try:
+        word_meta = []
         if hasattr(sub_maker, "cues") and sub_maker.cues:
-            sub_items = _build_subtitle_items_from_edge_cues(sub_maker, script_lines)
+            sub_items, word_meta = _build_subtitle_items_from_edge_cues(
+                sub_maker, script_lines
+            )
         else:
             sub_items = _build_subtitle_items_from_legacy_submaker(
                 sub_maker, script_lines
@@ -1443,7 +1443,16 @@ def create_subtitle(sub_maker: SubMaker, text: str, subtitle_file: str):
             )
             return
 
-        _write_subtitle_items(sub_items, subtitle_file)
+        if _write_subtitle_items(sub_items, subtitle_file) and word_meta:
+            # 逐词时间轴 sidecar：供视频渲染端做卡拉OK式逐词高亮。
+            # 写失败不影响主流程，渲染端会自动退回按词长估算。
+            sidecar_file = os.path.splitext(subtitle_file)[0] + ".words.json"
+            try:
+                with open(sidecar_file, "w", encoding="utf-8") as f:
+                    json.dump(word_meta, f, ensure_ascii=False)
+                logger.info(f"word timings sidecar created: {sidecar_file}")
+            except Exception as e:
+                logger.warning(f"failed to write word timings sidecar: {e}")
     except Exception as e:
         logger.error(f"failed, error: {str(e)}")
 
@@ -1531,7 +1540,7 @@ if __name__ == "__main__":
             "zh-CN-YunxiNeural",
         ]
         text = """
-        静夜思是唐代诗人李白创作的一首五言古诗。这首诗描绘了诗人在寂静的夜晚，看到窗前的明月，不禁想起远方的家乡和亲人，表达了他对家乡和亲人的深深思念之情。全诗内容是：“床前明月光，疑是地上霜。举头望明月，低头思故乡。”在这短短的四句诗中，诗人通过“明月”和“思故乡”的意象，巧妙地表达了离乡背井人的孤独与哀愁。首句“床前明月光”设景立意，通过明亮的月光引出诗人的遐想；“疑是地上霜”增添了夜晚的寒冷感，加深了诗人的孤寂之情；“举头望明月”和“低头思故乡”则是情感的升华，展现了诗人内心深处的乡愁和对家的渴望。这首诗简洁明快，情感真挚，是中国古典诗歌中非常著名的一首，也深受后人喜爱和推崇。
+        静夜思是唐代诗人李白创作的一首五言古诗。这首诗描绘了诗人在寂静的夜晚，看到窗前的明月，不禁想起远方的家乡和亲人，表达了他对家乡和亲人的深深思念之情。全诗内容是："床前明月光，疑是地上霜。举头望明月，低头思故乡。"在这短短的四句诗中，诗人通过"明月"和"思故乡"的意象，巧妙地表达了离乡背井人的孤独与哀愁。首句"床前明月光"设景立意，通过明亮的月光引出诗人的遐想；"疑是地上霜"增添了夜晚的寒冷感，加深了诗人的孤寂之情；"举头望明月"和"低头思故乡"则是情感的升华，展现了诗人内心深处的乡愁和对家的渴望。这首诗简洁明快，情感真挚，是中国古典诗歌中非常著名的一首，也深受后人喜爱和推崇。
             """
 
         text = """

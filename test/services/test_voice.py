@@ -572,7 +572,7 @@ class TestVoiceService(unittest.TestCase):
             )
         sub_maker = SimpleNamespace(cues=cues)
 
-        sub_items = vs._build_subtitle_items_from_edge_cues(sub_maker, script_lines)
+        sub_items, _ = vs._build_subtitle_items_from_edge_cues(sub_maker, script_lines)
 
         self.assertEqual(len(sub_items), len(script_lines))
         self.assertIn("1,000 years", sub_items[-1])
@@ -632,7 +632,7 @@ class TestVoiceService(unittest.TestCase):
             ]
         )
 
-        sub_items = vs._build_subtitle_items_from_edge_cues(sub_maker, script_lines)
+        sub_items, _ = vs._build_subtitle_items_from_edge_cues(sub_maker, script_lines)
 
         self.assertEqual(len(sub_items), len(script_lines))
         self.assertIn("أهلاً وسهلاً بك في المدرسة", sub_items[0])
