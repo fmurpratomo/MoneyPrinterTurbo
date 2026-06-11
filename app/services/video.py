@@ -1,8 +1,11 @@
+import bisect
 import glob
 import itertools
 import io
+import json
 import os
 import random
+import re
 import gc
 import shutil
 import subprocess
@@ -507,7 +510,7 @@ def _render_tiktok_subtitle_image(
     video_width: int,
     font_size: int,
     text_color: str = "#FFFFFF",
-    highlight_idx: int = None,
+    highlight_idx: "int | None" = None,
 ):
     """Render one subtitle phrase in TikTok style: bold uppercase white text
     with a black outline. Returns an RGBA numpy array (or None for empty
@@ -552,6 +555,9 @@ def _render_tiktok_subtitle_image(
             if idx == highlight_idx:
                 bbox = draw.textbbox((x, y), w, font=font, stroke_width=stroke_w)
                 p = int(font_size * 0.18)
+                # Pill padding must fit within inter-word gap minus stroke widths:
+                # inter-word gap = font_size*0.12 + space_width; each adjacent word has
+                # stroke_width (~font_size*0.08); this padding (0.18*font_size) stays clear
                 draw.rounded_rectangle(
                     [bbox[0] - p, bbox[1] - p, bbox[2] + p, bbox[3] + p],
                     radius=int(font_size * 0.25),
@@ -565,6 +571,70 @@ def _render_tiktok_subtitle_image(
         y += line_step
 
     return np.array(canvas)
+
+
+def _load_word_timings(subtitle_path: str) -> dict:
+    """Load the word-timing sidecar written by voice.create_subtitle
+    (subtitle.words.json next to the SRT). Returns {phrase_idx: words}
+    or {} when missing/corrupt — caller falls back to estimation."""
+    sidecar = os.path.splitext(subtitle_path)[0] + ".words.json"
+    if not os.path.exists(sidecar):
+        return {}
+    try:
+        with open(sidecar, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        return {item["phrase_idx"]: item["words"] for item in data}
+    except Exception as e:
+        logger.warning(f"failed to load word timings sidecar {sidecar}: {e}")
+        return {}
+
+
+def _normalize_word_for_matching(text: str) -> str:
+    return re.sub(r"[_\W]+", "", text).casefold()
+
+
+def _compute_word_windows(
+    phrase: str, srt_start: float, srt_end: float, sidecar_words=None
+) -> list:
+    """Per displayed word, a (start, end) window in seconds relative to the
+    phrase start. Windows are contiguous: each ends where the next begins,
+    so the pill holds through inter-word TTS gaps. Sidecar timings are used
+    when they align with the phrase's whitespace tokens; otherwise the
+    phrase duration is split proportionally to word length."""
+    words = [w for w in phrase.strip().split() if w]
+    if not words:
+        return []
+    duration = max(srt_end - srt_start, 0.01)
+
+    if (
+        sidecar_words
+        and len(sidecar_words) == len(words)
+        and all(
+            _normalize_word_for_matching(sw["w"]) == _normalize_word_for_matching(w)
+            for sw, w in zip(sidecar_words, words)
+        )
+    ):
+        starts = [
+            min(max(sw["start"] - srt_start, 0.0), duration) for sw in sidecar_words
+        ]
+        starts[0] = 0.0
+        windows = []
+        for i in range(len(words)):
+            end = starts[i + 1] if i + 1 < len(words) else duration
+            windows.append((starts[i], max(end, starts[i])))
+        return windows
+
+    total_chars = sum(len(w) for w in words)
+    windows = []
+    cursor = 0.0
+    for i, w in enumerate(words):
+        if i == len(words) - 1:
+            end = duration
+        else:
+            end = cursor + duration * len(w) / total_chars
+        windows.append((cursor, end))
+        cursor = end
+    return windows
 
 
 def _split_title_lines(words, max_lines=3):

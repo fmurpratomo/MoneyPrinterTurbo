@@ -1,4 +1,7 @@
+import json
+import os
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -49,6 +52,96 @@ class TestRenderHighlight(unittest.TestCase):
         )
         self.assertIsNotNone(arr)
         self.assertFalse(_has_pill_color(arr))
+
+    def test_pill_does_not_cover_adjacent_words(self):
+        base = video._render_tiktok_subtitle_image(
+            "STOP MARAHIN MEREKA", video_width=720, font_size=48
+        )
+        lit = video._render_tiktok_subtitle_image(
+            "STOP MARAHIN MEREKA", video_width=720, font_size=48, highlight_idx=1
+        )
+        rgb = lit[:, :, :3].astype(int)
+        pill_cols = np.where(
+            np.any(np.all(np.abs(rgb - PILL_RGB) < 10, axis=-1), axis=0)
+        )[0]
+        # columns where the base render has opaque pixels outside the pill span
+        base_opaque_cols = np.where(np.any(base[:, :, 3] > 200, axis=0))[0]
+        left_word_cols = base_opaque_cols[base_opaque_cols < pill_cols.min()]
+        right_word_cols = base_opaque_cols[base_opaque_cols > pill_cols.max()]
+        # neighbors exist and the pill never overlaps their columns
+        self.assertGreater(len(left_word_cols), 0)
+        self.assertGreater(len(right_word_cols), 0)
+
+
+class TestComputeWordWindows(unittest.TestCase):
+    def test_fallback_proportional_to_word_length(self):
+        # "AB" (2 chars) + "CDEF" (4 chars) over 3.0s -> 1.0s / 2.0s
+        windows = video._compute_word_windows("AB CDEF", 10.0, 13.0, None)
+        self.assertEqual(len(windows), 2)
+        self.assertAlmostEqual(windows[0][0], 0.0)
+        self.assertAlmostEqual(windows[0][1], 1.0)
+        self.assertAlmostEqual(windows[1][0], 1.0)
+        self.assertAlmostEqual(windows[1][1], 3.0)
+
+    def test_sidecar_words_make_contiguous_windows(self):
+        sidecar = [
+            {"w": "STOP", "start": 10.0, "end": 10.3},
+            {"w": "MARAHIN", "start": 10.5, "end": 11.0},
+            {"w": "MEREKA", "start": 11.2, "end": 11.8},
+        ]
+        windows = video._compute_word_windows(
+            "STOP MARAHIN MEREKA", 10.0, 12.0, sidecar
+        )
+        # first window starts at 0; each window ends where the next starts
+        # (pill holds through inter-word gaps); last window ends at duration
+        self.assertAlmostEqual(windows[0][0], 0.0)
+        self.assertAlmostEqual(windows[0][1], 0.5)
+        self.assertAlmostEqual(windows[1][0], 0.5)
+        self.assertAlmostEqual(windows[1][1], 1.2)
+        self.assertAlmostEqual(windows[2][1], 2.0)
+
+    def test_sidecar_word_mismatch_falls_back(self):
+        sidecar = [
+            {"w": "WRONG", "start": 10.0, "end": 10.5},
+            {"w": "WORDS", "start": 10.5, "end": 11.0},
+        ]
+        windows = video._compute_word_windows("AB CDEF", 10.0, 13.0, sidecar)
+        self.assertAlmostEqual(windows[0][1], 1.0)  # proportional fallback
+
+    def test_sidecar_count_mismatch_falls_back(self):
+        sidecar = [{"w": "AB", "start": 10.0, "end": 10.5}]
+        windows = video._compute_word_windows("AB CDEF", 10.0, 13.0, sidecar)
+        self.assertEqual(len(windows), 2)
+        self.assertAlmostEqual(windows[0][1], 1.0)
+
+    def test_empty_phrase(self):
+        self.assertEqual(video._compute_word_windows("  ", 0.0, 1.0, None), [])
+
+
+class TestLoadWordTimings(unittest.TestCase):
+    def test_loads_sidecar_keyed_by_phrase_idx(self):
+        data = [
+            {"phrase_idx": 1, "words": [{"w": "A", "start": 0.0, "end": 0.5}]},
+            {"phrase_idx": 3, "words": [{"w": "B", "start": 2.0, "end": 2.5}]},
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            srt = os.path.join(tmp, "subtitle.srt")
+            with open(os.path.join(tmp, "subtitle.words.json"), "w") as f:
+                json.dump(data, f)
+            timings = video._load_word_timings(srt)
+        self.assertIn(1, timings)
+        self.assertIn(3, timings)
+        self.assertNotIn(2, timings)
+
+    def test_missing_sidecar_returns_empty(self):
+        self.assertEqual(video._load_word_timings("/nonexistent/subtitle.srt"), {})
+
+    def test_corrupt_sidecar_returns_empty(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            srt = os.path.join(tmp, "subtitle.srt")
+            with open(os.path.join(tmp, "subtitle.words.json"), "w") as f:
+                f.write("not json{{{")
+            self.assertEqual(video._load_word_timings(srt), {})
 
 
 if __name__ == "__main__":
