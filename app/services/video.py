@@ -510,7 +510,7 @@ def _render_tiktok_subtitle_image(
     video_width: int,
     font_size: int,
     text_color: str = "#FFFFFF",
-    highlight_idx: "int | None" = None,
+    highlight_idx: int | None = None,
 ):
     """Render one subtitle phrase in TikTok style: bold uppercase white text
     with a black outline. Returns an RGBA numpy array (or None for empty
@@ -555,9 +555,9 @@ def _render_tiktok_subtitle_image(
             if idx == highlight_idx:
                 bbox = draw.textbbox((x, y), w, font=font, stroke_width=stroke_w)
                 p = int(font_size * 0.18)
-                # Pill padding must fit within inter-word gap minus stroke widths:
-                # inter-word gap = font_size*0.12 + space_width; each adjacent word has
-                # stroke_width (~font_size*0.08); this padding (0.18*font_size) stays clear
+                # Pill pad extends into the inter-word gap (space_w = space glyph +
+                # 0.12*font_size); it must stay under space_w minus both words' stroke
+                # (0.08*font_size each) or the opaque pill clips the neighbor's outline.
                 draw.rounded_rectangle(
                     [bbox[0] - p, bbox[1] - p, bbox[2] + p, bbox[3] + p],
                     radius=int(font_size * 0.25),

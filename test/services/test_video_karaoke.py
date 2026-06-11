@@ -61,16 +61,17 @@ class TestRenderHighlight(unittest.TestCase):
             "STOP MARAHIN MEREKA", video_width=720, font_size=48, highlight_idx=1
         )
         rgb = lit[:, :, :3].astype(int)
-        pill_cols = np.where(
-            np.any(np.all(np.abs(rgb - PILL_RGB) < 10, axis=-1), axis=0)
-        )[0]
-        # columns where the base render has opaque pixels outside the pill span
+        pill_cols = set(
+            np.where(np.any(np.all(np.abs(rgb - PILL_RGB) < 10, axis=-1), axis=0))[0]
+        )
         base_opaque_cols = np.where(np.any(base[:, :, 3] > 200, axis=0))[0]
-        left_word_cols = base_opaque_cols[base_opaque_cols < pill_cols.min()]
-        right_word_cols = base_opaque_cols[base_opaque_cols > pill_cols.max()]
-        # neighbors exist and the pill never overlaps their columns
-        self.assertGreater(len(left_word_cols), 0)
-        self.assertGreater(len(right_word_cols), 0)
+        # split base columns into per-word clusters at gaps wider than 1px
+        clusters = np.split(
+            base_opaque_cols, np.where(np.diff(base_opaque_cols) > 1)[0] + 1
+        )
+        self.assertEqual(len(clusters), 3)  # three words, three clusters
+        self.assertTrue(pill_cols.isdisjoint(clusters[0]))   # STOP untouched
+        self.assertTrue(pill_cols.isdisjoint(clusters[-1]))  # MEREKA untouched
 
 
 class TestComputeWordWindows(unittest.TestCase):
