@@ -1237,6 +1237,61 @@ def _match_script_line(script_lines: list[str], current_text: str, sub_index: in
     return ""
 
 
+def _normalize_word_for_alignment(text: str) -> str:
+    """字幕逐词高亮用的归一化：去掉标点/下划线并 casefold。
+    与 `_match_script_line` 的归一化规则保持一致，保证 cue 文本
+    和脚本断句里的同一个词能对得上。"""
+    return re.sub(r"[_\W]+", "", text).casefold()
+
+
+def _align_cues_to_words(phrase_text: str, cues: list) -> Union[list, None]:
+    """
+    把一条字幕短语消费掉的 TTS cues 对齐到短语的逐词时间轴。
+
+    Args:
+        phrase_text: SRT 里最终落盘的短语文本（按空格分词）
+        cues: 该短语消费的 cue 列表，元素为 (text, start_seconds, end_seconds)
+
+    Returns:
+        [{"w": 原词, "start": 秒, "end": 秒}, ...]；对不齐时返回 None，
+        调用方据此放弃该短语的逐词时间（渲染端会按词长估算兜底）。
+    """
+    words = [w for w in phrase_text.split() if w]
+    if not words or not cues:
+        return None
+    word_norms = [_normalize_word_for_alignment(w) for w in words]
+    # 纯标点的"词"无法与 cue 对齐
+    if any(not wn for wn in word_norms):
+        return None
+
+    result = []
+    ci = 0
+    for word, word_norm in zip(words, word_norms):
+        buf = ""
+        start = None
+        end = None
+        while ci < len(cues) and len(buf) < len(word_norm):
+            cue_text, cue_start, cue_end = cues[ci]
+            ci += 1
+            cue_norm = _normalize_word_for_alignment(cue_text)
+            if not cue_norm:
+                continue
+            if start is None:
+                start = cue_start
+            buf += cue_norm
+            end = cue_end
+        if buf != word_norm or start is None:
+            return None
+        result.append({"w": word, "start": round(start, 3), "end": round(end, 3)})
+
+    # 还剩带内容的 cue 没消费，说明短语与 cues 不一致
+    while ci < len(cues):
+        if _normalize_word_for_alignment(cues[ci][0]):
+            return None
+        ci += 1
+    return result
+
+
 def _write_subtitle_items(sub_items: list[str], subtitle_file: str) -> bool:
     """
     将已经聚合好的字幕段写入到 SRT 文件，并做一次基本可读性验证。
