@@ -673,12 +673,14 @@ def _build_karaoke_subtitle_clip(
     starts = [w_start for (w_start, _) in windows]
     duration = max(end_t - start_t, 0.01)
     rgb_frames = [v[:, :, :3] for v in variants]
-    mask_frames = [v[:, :, 3] / 255.0 for v in variants]
+    mask_frames = [(v[:, :, 3] / 255.0).astype(np.float32) for v in variants]
 
     def pick(t):
         i = bisect.bisect_right(starts, t) - 1
         return max(0, min(i, len(variants) - 1))
 
+    # frame_function returns shared pre-rendered buffers; downstream effects
+    # must not mutate frames in place.
     clip = VideoClip(frame_function=lambda t: rgb_frames[pick(t)], duration=duration)
     mask = VideoClip(
         frame_function=lambda t: mask_frames[pick(t)],
