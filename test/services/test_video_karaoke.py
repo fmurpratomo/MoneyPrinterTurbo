@@ -164,5 +164,50 @@ class TestLoadWordTimings(unittest.TestCase):
             self.assertEqual(video._load_word_timings(srt), {})
 
 
+class TestBuildKaraokeClip(unittest.TestCase):
+    def test_clip_switches_highlight_over_time(self):
+        item = ((0.0, 1.5), "STOP MARAHIN MEREKA")
+        sidecar = [
+            {"w": "STOP", "start": 0.0, "end": 0.4},
+            {"w": "MARAHIN", "start": 0.4, "end": 1.0},
+            {"w": "MEREKA", "start": 1.0, "end": 1.5},
+        ]
+        clip = video._build_karaoke_subtitle_clip(
+            item, video_width=720, font_size=48, sidecar_words=sidecar
+        )
+        self.assertIsNotNone(clip)
+        self.assertAlmostEqual(clip.duration, 1.5)
+        f_word1 = clip.get_frame(0.1)
+        f_word2 = clip.get_frame(0.6)
+        f_word3 = clip.get_frame(1.2)
+        self.assertFalse(np.array_equal(f_word1, f_word2))
+        self.assertFalse(np.array_equal(f_word2, f_word3))
+        # every frame contains the pill (RGB only; mask is separate)
+        for frame in (f_word1, f_word2, f_word3):
+            close = np.all(np.abs(frame.astype(int) - PILL_RGB) < 10, axis=-1)
+            self.assertTrue(bool(np.any(close)))
+        # mask exists and is non-trivial
+        self.assertIsNotNone(clip.mask)
+        m = clip.mask.get_frame(0.1)
+        self.assertGreater(float(m.max()), 0.5)
+
+    def test_clip_without_sidecar_uses_estimation(self):
+        item = ((0.0, 2.0), "STOP MARAHIN MEREKA")
+        clip = video._build_karaoke_subtitle_clip(
+            item, video_width=720, font_size=48, sidecar_words=None
+        )
+        self.assertIsNotNone(clip)
+        self.assertFalse(
+            np.array_equal(clip.get_frame(0.05), clip.get_frame(1.9))
+        )
+
+    def test_empty_phrase_returns_none(self):
+        self.assertIsNone(
+            video._build_karaoke_subtitle_clip(
+                ((0.0, 1.0), "   "), video_width=720, font_size=48
+            )
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

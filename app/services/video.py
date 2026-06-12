@@ -21,6 +21,7 @@ from moviepy import (
     CompositeVideoClip,
     ImageClip,
     TextClip,
+    VideoClip,
     VideoFileClip,
     afx,
     vfx,
@@ -640,6 +641,53 @@ def _compute_word_windows(
     return windows
 
 
+def _build_karaoke_subtitle_clip(
+    subtitle_item,
+    video_width: int,
+    font_size: int,
+    sidecar_words=None,
+):
+    """Build one karaoke subtitle clip for an SRT phrase: pre-render one
+    image variant per word (pill on that word) and switch variants over
+    time with a frame_function — one moviepy clip per phrase, same as the
+    previous static implementation. Returns an unpositioned clip (duration
+    set, start/end NOT set) or None for empty phrases."""
+    (start_t, end_t), phrase = subtitle_item
+    words = [w for w in phrase.strip().split() if w]
+    if not words:
+        return None
+
+    variants = [
+        _render_tiktok_subtitle_image(
+            phrase,
+            video_width=video_width,
+            font_size=font_size,
+            highlight_idx=i,
+        )
+        for i in range(len(words))
+    ]
+    if any(v is None for v in variants):
+        return None
+
+    windows = _compute_word_windows(phrase, start_t, end_t, sidecar_words)
+    starts = [w_start for (w_start, _) in windows]
+    duration = max(end_t - start_t, 0.01)
+    rgb_frames = [v[:, :, :3] for v in variants]
+    mask_frames = [v[:, :, 3] / 255.0 for v in variants]
+
+    def pick(t):
+        i = bisect.bisect_right(starts, t) - 1
+        return max(0, min(i, len(variants) - 1))
+
+    clip = VideoClip(frame_function=lambda t: rgb_frames[pick(t)], duration=duration)
+    mask = VideoClip(
+        frame_function=lambda t: mask_frames[pick(t)],
+        is_mask=True,
+        duration=duration,
+    )
+    return clip.with_mask(mask)
+
+
 def _split_title_lines(words, max_lines=3):
     """Distribute words over up to max_lines lines, balancing by character
     count while preserving word order."""
@@ -1156,22 +1204,23 @@ def generate_video(
             return "#000000" if params.text_background_color else None
         return params.text_background_color
 
-    def create_text_clip(subtitle_item):
-        # TikTok-style subtitles (per user's reference image): bold uppercase
-        # white text with black outline, middle word boxed in red. Rendered
-        # with PIL for full control; subtitle color/background settings from
-        # the UI no longer apply (font size still does).
-        phrase = subtitle_item[1]
-        sub_img = _render_tiktok_subtitle_image(
-            phrase, video_width=video_width, font_size=int(params.font_size)
+    def create_text_clip(subtitle_item, sidecar_words=None):
+        # TikTok karaoke subtitles (per user's reference video): bold
+        # uppercase white text with black outline; the spoken word gets a
+        # pink pill that follows the voice. Word timings come from the
+        # subtitle.words.json sidecar when available, otherwise estimated
+        # from word lengths. UI subtitle color/background settings no
+        # longer apply (font size still does).
+        _clip = _build_karaoke_subtitle_clip(
+            subtitle_item,
+            video_width=video_width,
+            font_size=int(params.font_size),
+            sidecar_words=sidecar_words,
         )
-        if sub_img is None:
+        if _clip is None:
             return None
-        _clip = ImageClip(sub_img, transparent=True)
-        duration = subtitle_item[0][1] - subtitle_item[0][0]
         _clip = _clip.with_start(subtitle_item[0][0])
         _clip = _clip.with_end(subtitle_item[0][1])
-        _clip = _clip.with_duration(duration)
         if params.subtitle_position == "bottom":
             _clip = _clip.with_position(("center", video_height * 0.95 - _clip.h))
         elif params.subtitle_position == "top":
@@ -1206,9 +1255,12 @@ def generate_video(
         sub = SubtitlesClip(
             subtitles=subtitle_path, encoding="utf-8", make_textclip=make_textclip
         )
+        word_timings = _load_word_timings(subtitle_path)
         text_clips = []
-        for item in sub.subtitles:
-            clip = create_text_clip(subtitle_item=item)
+        for phrase_idx, item in enumerate(sub.subtitles, start=1):
+            clip = create_text_clip(
+                subtitle_item=item, sidecar_words=word_timings.get(phrase_idx)
+            )
             if clip is not None:
                 text_clips.append(clip)
         video_clip = CompositeVideoClip([video_clip, *text_clips])
