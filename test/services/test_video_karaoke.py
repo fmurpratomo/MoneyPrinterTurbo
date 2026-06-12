@@ -118,6 +118,25 @@ class TestComputeWordWindows(unittest.TestCase):
     def test_empty_phrase(self):
         self.assertEqual(video._compute_word_windows("  ", 0.0, 1.0, None), [])
 
+    def test_out_of_order_sidecar_starts_are_clamped_monotonic(self):
+        sidecar = [
+            {"w": "AB", "start": 10.0, "end": 10.4},
+            {"w": "CD", "start": 11.5, "end": 11.9},
+            {"w": "EF", "start": 10.8, "end": 11.2},  # out of order
+        ]
+        windows = video._compute_word_windows("AB CD EF", 10.0, 12.0, sidecar)
+        starts = [w[0] for w in windows]
+        self.assertEqual(starts, sorted(starts))
+        for start, end in windows:
+            self.assertGreaterEqual(end, start)
+
+    def test_zero_or_negative_duration_is_clamped(self):
+        windows = video._compute_word_windows("AB CD", 5.0, 5.0, None)
+        self.assertEqual(len(windows), 2)
+        for start, end in windows:
+            self.assertGreaterEqual(end, start)
+        self.assertAlmostEqual(windows[-1][1], 0.01)
+
 
 class TestLoadWordTimings(unittest.TestCase):
     def test_loads_sidecar_keyed_by_phrase_idx(self):

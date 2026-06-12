@@ -618,6 +618,9 @@ def _compute_word_windows(
             min(max(sw["start"] - srt_start, 0.0), duration) for sw in sidecar_words
         ]
         starts[0] = 0.0
+        # bisect-based variant picking requires non-decreasing starts; corrupt sidecars may be out of order.
+        for i in range(1, len(starts)):
+            starts[i] = max(starts[i], starts[i - 1])
         windows = []
         for i in range(len(words)):
             end = starts[i + 1] if i + 1 < len(words) else duration
