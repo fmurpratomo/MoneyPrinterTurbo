@@ -280,14 +280,20 @@ def open_task_folder(task_id):
             return
 
         # 若用户配置了输出目录且已复制完成，优先打开输出目录，方便查找成品。
+        # 成品按日期目录（yyyy-mm-dd）存放：复制发生在任务完成时，所以优先打开
+        # 今天的目录；任务跨午夜时再回退到 task_id 中的日期。
         output_root = (config.app.get("video_output_dir") or "").strip()
         if output_root:
-            output_path = os.path.abspath(
-                os.path.join(os.path.expanduser(output_root), normalized_task_id)
-            )
-            if os.path.isdir(output_path):
-                webbrowser.open(f"file://{output_path}")
-                return
+            day_candidates = [datetime.now().strftime("%Y-%m-%d")]
+            if re.fullmatch(r"\d{4}-\d{2}-\d{2}", normalized_task_id[:10]):
+                day_candidates.append(normalized_task_id[:10])
+            for day in day_candidates:
+                output_path = os.path.abspath(
+                    os.path.join(os.path.expanduser(output_root), day)
+                )
+                if os.path.isdir(output_path):
+                    webbrowser.open(f"file://{output_path}")
+                    return
 
         tasks_root = os.path.abspath(os.path.join(root_dir, "storage", "tasks"))
         path = os.path.abspath(os.path.join(tasks_root, normalized_task_id))

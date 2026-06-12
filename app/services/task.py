@@ -3,6 +3,7 @@ import os.path
 import re
 import shutil
 import subprocess
+from datetime import datetime
 from os import path
 
 from loguru import logger
@@ -519,10 +520,24 @@ def start(task_id, params: VideoParams, stop_at: str = "video"):
     output_root = (config.app.get("video_output_dir") or "").strip()
     if output_root:
         try:
-            dest_dir = path.join(path.expanduser(output_root), task_id)
+            # Videos are grouped per day: <output>/<yyyy-mm-dd>/<title HH-MM-SS>.mp4.
+            # makedirs(exist_ok=True) reuses the day folder when it already exists.
+            now = datetime.now()
+            dest_dir = path.join(
+                path.expanduser(output_root), now.strftime("%Y-%m-%d")
+            )
             os.makedirs(dest_dir, exist_ok=True)
-            for video_path in final_video_paths:
-                shutil.copy2(video_path, dest_dir)
+            time_part = now.strftime("%H-%M-%S")
+            for i, video_path in enumerate(final_video_paths):
+                title = video_titles[i] if i < len(video_titles) else ""
+                safe_title = re.sub(r'[\\/:*?"<>|\x00-\x1f]', "", title).strip()
+                base_name = f"{safe_title or 'video'} {time_part}"
+                dest_path = path.join(dest_dir, f"{base_name}.mp4")
+                n = 2
+                while path.exists(dest_path):
+                    dest_path = path.join(dest_dir, f"{base_name}-{n}.mp4")
+                    n += 1
+                shutil.copy2(video_path, dest_path)
             logger.success(f"videos copied to output folder: {dest_dir}")
         except Exception as e:
             logger.warning(
